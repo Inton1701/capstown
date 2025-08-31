@@ -1,271 +1,618 @@
-/**
- * Auto-Dosing Manager
- * Centralized service for managing auto-dosing state and synchronization
- */
-
 const autoDosingLogger = require('../utils/autoDosingLogger');
-const websocketService = require('./websocket');
+const { Actuator } = require('../models/Actuator');
+const { Sensor } = require('../models/Sensor');
+const { broadcastFertilizerProgress } = require('./websocket');
+
+// Temporary storage for successful dispensing events in auto-dosing
+let pendingAutoDosingRecords = [];
 
 class AutoDosingManager {
   constructor() {
-    // Initialize with default state
+    // Simplified state with only essential properties
     this.state = {
       active: false,
       targetEC: null,
       currentEC: null,
-      checkInterval: 900, // Default: 15 minutes
-      dispensingDelay: 5,
-      mixingTime: 300, // Default: 5 minutes of mixing time
-      waterVolume: 100,
+      tolerance: 0.1,
+      mixingTime: 300,
       fertilizers: [],
-      lastCheck: null,
-      lastDispensing: null,
-      dispensingInProgress: false,
-      inMixingPhase: false,
-      mixingEndTime: null,
-      nextCheckTime: null,
-      lastUpdated: Date.now(),
-      clients: new Set()
+      doseAmount: 5,
+      maxCycles: 20,
+      currentCycle: 0
     };
     
-    this.checkIntervalId = null;
+    this.timer = null;
+    this.lastValidEC = null;
   }
   
-  // Get current auto-dosing state
+  // Add missing getState method to fix compatibility with other services
   getState() {
     return { 
       ...this.state,
-      clients: this.state.clients.size, // Only send count of connected clients
-      mixingTimeRemaining: this.getMixingTimeRemaining()
+      // Add additional properties needed by other systems
+      active: this.state.active,
+      dispensingInProgress: this.state.dispensing,
+      inMixingPhase: this.state.mixing,
+      lastValidEC: this.lastValidEC,
+      clients: { size: 0 }, // Maintain compatibility with old implementation
+      mixingTimeRemaining: this.state.mixing ? this.state.mixingTime : 0
     };
   }
   
-  // Get remaining mixing time in seconds with more validation
-  getMixingTimeRemaining() {
-    if (!this.state.inMixingPhase || !this.state.mixingEndTime) {
-      return 0;
-    }
+  // Get reference to ActuatorController
+  getActuatorController() {
+    return require('../controllers/ActuatorController');
+  }
+  
+  // Store successful auto-dosing dispensing event temporarily for batch processing
+  storeAutoDosingRecord(fertilizerId, amount, duration, cycle, actualAmount = null) {
+    const record = {
+      fertilizerId,
+      requestedAmount: amount,
+      actualAmount: actualAmount || amount,
+      duration,
+      cycle,
+      timestamp: new Date(),
+      success: true,
+      type: 'auto-dosing'
+    };
     
+    pendingAutoDosingRecords.push(record);
+    
+    return record;
+  }
+
+  // Get pending auto-dosing records for review
+  getPendingAutoDosingRecords() {
+    return [...pendingAutoDosingRecords];
+  }
+
+  // Save all pending auto-dosing records to database
+  async savePendingAutoDosingRecordsToDatabase() {
+    if (pendingAutoDosingRecords.length === 0) {
+      return { saved: 0, records: [] };
+    }
+
+    const recordsToSave = [...pendingAutoDosingRecords];
+
     try {
-      const now = Date.now();
-      const endTime = new Date(this.state.mixingEndTime).getTime();
+      const savedRecords = [];
       
-      if (isNaN(endTime)) {
-        autoDosingLogger.warn('Invalid mixing end time');
-        return 0;
+      for (const record of recordsToSave) {
+        const actuatorController = this.getActuatorController();
+        
+        try {
+          // Save as activity log entry with auto-dosing details
+          const activityData = {
+            actuatorId: record.fertilizerId,
+            action: 'auto_dose_completed',
+            details: {
+              requestedAmount: record.requestedAmount,
+              actualAmount: record.actualAmount,
+              duration: record.duration,
+              cycle: record.cycle,
+              efficiency: ((record.actualAmount / record.requestedAmount) * 100).toFixed(1) + '%'
+            },
+            timestamp: record.timestamp,
+            triggeredBy: 'system',
+            type: 'auto'
+          };
+
+          // Save to activity log
+          await actuatorController.logActivity(record.fertilizerId, activityData);
+          savedRecords.push(record);
+        } catch (saveError) {
+          // Skip failed records
+        }
       }
+
+      // Clear the pending records after successful save
+      pendingAutoDosingRecords = [];
       
-      const remaining = Math.max(0, Math.floor((endTime - now) / 1000));
+      return { saved: savedRecords.length, records: savedRecords };
       
-      // Apply a sanity check - maximum 1 hour
-      return Math.min(remaining, 3600);
     } catch (error) {
-      autoDosingLogger.error(`Error calculating mixing time: ${error.message}`);
-      return 0;
+      throw error;
     }
   }
   
-  // Update state and broadcast changes
+  // Simple method to update state and broadcast
   updateState(updates) {
-    // Update state
-    this.state = {
-      ...this.state,
-      ...updates,
-      lastUpdated: Date.now()
-    };
-    
-    // Broadcast updated state to all clients
+    this.state = { ...this.state, ...updates };
     this.broadcastState();
-    
-    // Log significant state changes
-    if (updates.active !== undefined || 
-        updates.dispensingInProgress !== undefined ||
-        updates.inMixingPhase !== undefined ||
-        updates.currentEC !== undefined) {
-      autoDosingLogger.info(`Auto-dosing state updated: ${JSON.stringify({
-        active: this.state.active,
-        dispensing: this.state.dispensingInProgress,
-        mixing: this.state.inMixingPhase,
-        currentEC: this.state.currentEC,
-        targetEC: this.state.targetEC
-      })}`);
-    }
-    
     return this.state;
   }
   
-  // Broadcast current state to all clients
+  // Broadcast current state to clients
   broadcastState() {
     try {
-      if (typeof websocketService.broadcastAutoDosingStatus === 'function') {
-        websocketService.broadcastAutoDosingStatus(this.getState());
-      } else {
-        // Log error but don't fail
-        autoDosingLogger.warn('broadcastAutoDosingStatus function not available yet - broadcast will be skipped');
-      }
+      // CRITICAL FIX: Log the state we're broadcasting
+      autoDosingLogger.info(`Broadcasting state: active=${this.state.active}, dispensing=${this.state.dispensing}, mixing=${this.state.mixing}, currentEC=${this.state.currentEC}, targetEC=${this.state.targetEC}, cycle=${this.state.currentCycle}/${this.state.maxCycles}`);
+      
+      // Add more information in the broadcast to ensure UI updates correctly
+      broadcastFertilizerProgress({
+        isDispensing: this.state.dispensing,
+        autoDosingMode: true,
+        autoDosingActive: this.state.active,
+        inMixingPhase: this.state.mixing,
+        mixingTimeRemaining: this.state.mixing ? this.state.mixingTime : 0,
+        currentEC: this.state.currentEC,
+        targetEC: this.state.targetEC,
+        currentCycle: this.state.currentCycle,
+        maxCycles: this.state.maxCycles,
+        waterVolume: this.state.waterVolume || 100,
+        tolerance: this.state.tolerance,
+        doseAmount: this.state.doseAmount,
+        fertilizers: this.state.fertilizers,
+        // Add status indicators
+        status: this.state.dispensing ? 'dispensing' : (this.state.mixing ? 'mixing' : 'waiting'),
+        // Add timestamp to force UI refresh
+        timestamp: Date.now()
+      });
     } catch (error) {
-      autoDosingLogger.error(`Error broadcasting auto-dosing state: ${error.message}`);
+      autoDosingLogger.error(`Error broadcasting: ${error.message}`);
     }
   }
   
-  // Modify the start method to handle already active auto-dosing
-  start(config) {
-    // Check if already active
-    if (this.state.active) {
-      // Check if force restart is enabled in config
-      if (config.forceRestart) {
-        autoDosingLogger.info('Auto-dosing is already active - Force restarting with new configuration');
-        
-        // First stop the current auto-dosing session
-        this.stop();
-        
-        // Short delay to ensure clean state
-        setTimeout(() => {
-          this._startNewSession(config);
-        }, 500);
-        
-        return { 
-          success: true, 
-          message: 'Auto-dosing restarted with new configuration' 
-        };
+  // Start auto-dosing with simplified flow
+  async startAutoDosing(config) {
+    try {
+ if (!config.targetEC || !config.fertilizers) {
+      throw new Error('Missing required fields');
+    }
+    
+    const targetEC = parseFloat(config.targetEC);
+    
+    // FIXED: Use EC value from frontend if available, otherwise try to get from sensor
+    let currentEC;
+    if (config.currentEC !== undefined && config.currentEC !== null) {
+      currentEC = parseFloat(config.currentEC);
+      // Normalize EC from μS/cm to mS/cm if needed
+      if (currentEC > 100) {
+        currentEC = currentEC / 1000;
       }
+      this.lastValidEC = currentEC; // Store as last valid EC
+      autoDosingLogger.info(`Using EC value from frontend: ${currentEC}`);
+    } else {
+      currentEC = await this.getEC();
+      autoDosingLogger.info(`Using EC value from sensor: ${currentEC}`);
+    }
+    
+    autoDosingLogger.info(`Starting auto-dosing - Current EC: ${currentEC}, Target EC: ${targetEC}`);
+    
+    if (targetEC <= currentEC) {
+      throw new Error(`Target EC (${targetEC}) must be greater than current EC (${currentEC})`);
+    }
+    
+    // If already active, stop first
+    if (this.state.active) {
+      await this.stopAutoDosing();
+    }
       
-      autoDosingLogger.warn('Attempted to start auto-dosing while already active');
-      return { 
-        success: false, 
-        message: 'Auto-dosing is already active. Stop current session first or use force restart.' 
+      // Setup auto-dosing
+      const actuatorController = this.getActuatorController();
+      await actuatorController.findAndDisableIrrigationPump();
+      await actuatorController.findAndActivateSensorPump();
+      
+      // CRITICAL FIX: Ensure fertilizers have the selectedAuto property
+      const enhancedFertilizers = config.fertilizers.map(f => ({
+        ...f,
+        selectedAuto: f.selectedAuto === undefined ? true : f.selectedAuto
+      }));
+      
+      autoDosingLogger.info(`Configured fertilizers: ${JSON.stringify(enhancedFertilizers.map(f => ({
+        id: f.id, 
+        name: f.name, 
+        selectedAuto: f.selectedAuto
+      })))}`);
+      
+      // Update state
+this.updateState({
+  active: true,
+  targetEC: targetEC,
+  currentEC: currentEC,
+  fertilizers: enhancedFertilizers,
+  doseAmount: config.incrementalDoseAmount || 5,
+  // FIXED: Use mixing time from frontend settings
+  mixingTime: config.mixingTime || (config.settings && config.settings.mixingTime) || 300,
+  maxCycles: config.maxCycles || (config.settings && config.settings.maxCycles) || 20,
+  tolerance: config.tolerance || (config.settings && config.settings.ecTolerance) || 0.1,
+  currentCycle: 0,
+  // CRITICAL FIX: Reset all states
+  dispensing: false,
+  mixing: false
+});
+      
+      // Start the cycle - delay by 2 seconds to ensure UI updates
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      await this.runDosingCycle();
+      
+      return {
+        status: 'started',
+        message: 'Auto-dosing started',
+        currentEC: currentEC,
+        targetEC: targetEC
       };
+    } catch (error) {
+      autoDosingLogger.error(`Start error: ${error.message}`);
+      await this.stopAutoDosing();
+      throw error;
     }
-    
-    // Start a new session if not already active
-    return this._startNewSession(config);
-  }
-
-  // Helper method to start a new auto-dosing session
-  _startNewSession(config) {
-    // Validate config
-    if (!config.targetEC || !config.mixingTime || !config.fertilizers) {
-      return { success: false, message: 'Invalid configuration' };
-    }
-    
-    // Update state with config
-    this.updateState({
-      active: true,
-      targetEC: config.targetEC,
-      currentEC: config.currentEC || null,
-      // Use mixingTime as the interval for EC checks/dosing cycles
-      checkInterval: config.mixingTime || 300,
-      dispensingDelay: config.dispensingDelay || 5,
-      mixingTime: config.mixingTime || 300,
-      waterVolume: config.waterVolume || 100,
-      fertilizers: config.fertilizers,
-      lastCheck: null,
-      lastDispensing: null,
-      dispensingInProgress: false,
-      inMixingPhase: false,
-      mixingEndTime: null,
-      nextCheckTime: Date.now() + 1000, // Start first check in 1 second
-    });
-    
-    // Log start
-    autoDosingLogger.info(`Auto-dosing started with target EC: ${config.targetEC}`);
-    
-    return { success: true };
   }
   
   // Stop auto-dosing
-  stop() {
-    // Only log if we're actually stopping something active
-    if (this.state.active) {
-      autoDosingLogger.info('Auto-dosing stopped');
-    }
-    
-    // Update state
-    this.updateState({
-      active: false,
-      dispensingInProgress: false,
-      inMixingPhase: false,
-      mixingEndTime: null
-    });
-    
-    return { success: true, message: 'Auto-dosing stopped' };
-  }
-  
-  // Set dispensing status
-  setDispensing(isDispensing, completed = false) {
-    this.updateState({ dispensingInProgress: isDispensing });
-    
-    if (isDispensing) {
-      autoDosingLogger.info('Auto-dosing dispensing started');
-    } else if (completed) {
-      // When dispensing completes, enter mixing phase with valid time calculation
-      const mixingTimeSeconds = this.state.mixingTime || 300; // Default to 5 minutes
-      const mixingEndTime = Date.now() + (mixingTimeSeconds * 1000);
+  async stopAutoDosing() {
+    try {
+      if (!this.state.active) return { status: 'not_active' };
       
-      this.updateState({ 
-        inMixingPhase: true,
-        mixingEndTime: mixingEndTime,
-        nextCheckTime: mixingEndTime // Next check is after mixing is complete
+      // Clear timer
+      if (this.timer) {
+        clearTimeout(this.timer);
+        this.timer = null;
+      }
+      
+      // Clean up pumps
+      const actuatorController = this.getActuatorController();
+      
+      // Stop any active fertilizer pumps
+      const activePumps = await Actuator.find({
+        type: 'fertilizer-pump',
+        status: 'active'
       });
       
-      autoDosingLogger.info(`Dispensing completed, entering mixing phase for ${mixingTimeSeconds} seconds until ${new Date(mixingEndTime).toISOString()}`);
+      for (const pump of activePumps) {
+        await actuatorController.updateStatus(pump.id, {
+          status: 'idle',
+          mode: 'manual'
+        }).catch(() => {});
+      }
       
-      // Set a timer to exit mixing phase
-      setTimeout(() => {
-        if (this.state.active && this.state.inMixingPhase) {
-          this.updateState({
-            inMixingPhase: false,
-            mixingEndTime: null
-          });
-          autoDosingLogger.info('Mixing phase completed');
+      // Restore irrigation pump and keep sensor pump active
+      await actuatorController.restoreIrrigationPumpMode().catch(() => {});
+      await actuatorController.keepSensorPumpActive().catch(() => {});
+      
+      // Save any pending auto-dosing records before resetting state
+      try {
+        const saveResult = await this.savePendingAutoDosingRecordsToDatabase();
+      } catch (saveError) {
+        // Continue with cleanup even if save fails
+      }
+      
+      // Update state
+      this.updateState({
+        active: false,
+        dispensing: false,
+        mixing: false,
+        currentCycle: 0
+      });
+      
+      return { status: 'stopped', message: 'Auto-dosing stopped' };
+    } catch (error) {
+      autoDosingLogger.error(`Stop error: ${error.message}`);
+      
+      // Save any pending records even during stop error
+      try {
+        const saveResult = await this.savePendingAutoDosingRecordsToDatabase();
+      } catch (saveError) {
+        // Continue with cleanup even if save fails
+      }
+      
+      this.updateState({ active: false });
+      throw error;
+    }
+  }
+  
+  // Simplified EC reading
+async getEC() {
+  try {
+    // Always fetch the latest Sensor document
+    const latestSensor = await require('../models/Sensor').Sensor.findOne().sort({ timestamp: -1 });
+    let ecValue = null;
+
+    if (
+      latestSensor &&
+      latestSensor.readings &&
+      latestSensor.readings.ec &&
+      latestSensor.readings.ec.value !== undefined &&
+      latestSensor.readings.ec.value !== null
+    ) {
+      ecValue = parseFloat(latestSensor.readings.ec.value);
+    }
+
+    if (ecValue === null || isNaN(ecValue)) {
+      autoDosingLogger.warn('No EC sensor reading available. Using last valid EC: ' + this.lastValidEC);
+      return this.lastValidEC !== null ? this.lastValidEC : undefined;
+    }
+
+    // Convert to mS/cm if needed
+    if (ecValue > 100) ecValue = ecValue / 1000;
+
+    if (ecValue > 0.01) {
+      this.lastValidEC = ecValue;
+      return ecValue;
+    } else {
+      autoDosingLogger.warn(`EC reading too low or zero (${ecValue}), using last valid EC: ${this.lastValidEC}`);
+      return this.lastValidEC !== null ? this.lastValidEC : undefined;
+    }
+  } catch (error) {
+    autoDosingLogger.error(`EC reading error: ${error.message}`);
+    return this.lastValidEC !== null ? this.lastValidEC : undefined;
+  }
+}
+  // Improved runDosingCycle with better debugging and fertilizer handling
+  async runDosingCycle() {
+  if (!this.state.active) return;
+  
+  try {
+    // FIXED: Simplify EC reading and ensure we get a valid value
+    let currentEC = await this.getEC();
+    
+    // If EC is undefined but we have a last valid reading, use that
+    if (currentEC === undefined && this.lastValidEC !== null) {
+      currentEC = this.lastValidEC;
+      autoDosingLogger.info(`Using last valid EC reading: ${currentEC}`);
+    }
+    
+    // Update state with current EC
+    if (currentEC !== undefined) {
+      this.updateState({ currentEC });
+    }
+    
+    autoDosingLogger.info(`Auto-dosing cycle check - Current EC: ${currentEC}, Target EC: ${this.state.targetEC}, Cycle: ${this.state.currentCycle}/${this.state.maxCycles}`);
+
+      // Check if target reached
+      if (this.state.targetEC - currentEC <= this.state.tolerance) {
+        // Save pending records before stopping
+        try {
+          const saveResult = await this.savePendingAutoDosingRecordsToDatabase();
+        } catch (saveError) {
+          // Continue with stop even if save fails
         }
-      }, mixingTimeSeconds * 1000);
+        await this.stopAutoDosing();
+        return;
+      }
+      
+      // Check if max cycles reached
+      if (this.state.currentCycle >= this.state.maxCycles) {
+        // Save pending records before stopping
+        try {
+          const saveResult = await this.savePendingAutoDosingRecordsToDatabase();
+        } catch (saveError) {
+          // Continue with stop even if save fails
+        }
+        await this.stopAutoDosing();
+        return;
+      }
+      
+      // CRITICAL FIX: Check if we have fertilizers before continuing
+      if (!this.state.fertilizers || !Array.isArray(this.state.fertilizers) || this.state.fertilizers.length === 0) {
+        autoDosingLogger.error('No fertilizers defined for auto-dosing');
+        this.updateState({ dispensing: false, mixing: false });
+        return;
+      }
+      
+      // CRITICAL FIX: Verify at least one fertilizer is selected or auto-select all
+      const hasSelectedFertilizers = this.state.fertilizers.some(f => f.selectedAuto === true);
+      if (!hasSelectedFertilizers) {
+        autoDosingLogger.warn('No fertilizers selected for auto-dosing. Auto-selecting all fertilizers.');
+        // Auto-select all fertilizers
+        this.updateState({
+          fertilizers: this.state.fertilizers.map(f => ({...f, selectedAuto: true}))
+        });
+        autoDosingLogger.info(`Auto-selected ${this.state.fertilizers.length} fertilizers for dosing`);
+      }
+      
+      // Increment cycle count
+      this.updateState({ 
+        currentCycle: this.state.currentCycle + 1,
+        dispensing: true,
+        mixing: false
+      });
+      
+      autoDosingLogger.info(`Starting fertilizer dispensing cycle ${this.state.currentCycle}`);
+      
+      // Dispense fertilizers
+      const dispensingResult = await this.dispenseFertilizers();
+      
+      if (dispensingResult === false) {
+        autoDosingLogger.error('Fertilizer dispensing failed or no fertilizers selected');
+        this.updateState({ dispensing: false, mixing: false });
+        
+        // Try again in 30 seconds
+        this.timer = setTimeout(() => this.runDosingCycle(), 30000);
+        return;
+      }
+      
+      // Start mixing phase
+      autoDosingLogger.info(`Starting mixing phase for ${this.state.mixingTime} seconds`);
+      this.updateState({ 
+        dispensing: false,
+        mixing: true
+      });
+      
+      // Wait for mixing, then check EC again
+      this.timer = setTimeout(() => {
+        autoDosingLogger.info('Mixing phase complete, checking EC again');
+        this.updateState({ mixing: false });
+        this.runDosingCycle();
+      }, this.state.mixingTime * 1000);
+      
+    } catch (error) {
+      autoDosingLogger.error(`Dosing cycle error: ${error.message}`);
+      this.updateState({ dispensing: false, mixing: false });
+      
+      // Save any pending records even on error
+      try {
+        const saveResult = await this.savePendingAutoDosingRecordsToDatabase();
+      } catch (saveError) {
+        // Continue with error handling even if save fails
+      }
+      
+      // Try again in 60 seconds if still active
+      if (this.state.active) {
+        autoDosingLogger.info('Scheduling retry after error');
+        this.timer = setTimeout(() => this.runDosingCycle(), 60000);
+      }
     }
   }
   
-  // Register a client
-  registerClient(clientId) {
-    this.state.clients.add(clientId);
-    autoDosingLogger.info(`Client ${clientId} registered for auto-dosing updates (${this.state.clients.size} total)`);
+  // Enhanced dispenseFertilizers with better debugging and error handling
+  async dispenseFertilizers() {
+    try {
+      const actuatorController = this.getActuatorController();
+      const doseAmount = this.state.doseAmount;
+      
+      // CRITICAL FIX: Log the entire fertilizers array for debugging
+      autoDosingLogger.info(`Fertilizers configuration: ${JSON.stringify(this.state.fertilizers.map(f => ({
+        id: f.id,
+        name: f.name,
+        selectedAuto: f.selectedAuto
+      })))}`);
+      
+      // Filter selected fertilizers
+      const selectedFertilizers = this.state.fertilizers
+        .filter(f => f.selectedAuto === true) // Explicitly check for true
+        .map(f => ({
+          id: f.id,
+          name: f.name || `Fertilizer ${f.id}`,
+          amount: doseAmount
+        }));
+      
+      // CRITICAL FIX: Better logging for selected fertilizers
+      autoDosingLogger.info(`Selected fertilizers: ${selectedFertilizers.length}. Details: ${JSON.stringify(selectedFertilizers)}`);
+      
+      if (selectedFertilizers.length === 0) {
+        autoDosingLogger.warn('No fertilizers selected for auto-dosing');
+        
+        // Auto-select all fertilizers as fallback
+        if (this.state.fertilizers.length > 0) {
+          const autoSelected = this.state.fertilizers.map(f => ({
+            id: f.id,
+            name: f.name || `Fertilizer ${f.id}`,
+            amount: doseAmount
+          }));
+          
+          autoDosingLogger.info(`Auto-selected all fertilizers: ${JSON.stringify(autoSelected.map(f => f.name))}`);
+          
+          // Update state with all fertilizers selected
+          this.updateState({
+            fertilizers: this.state.fertilizers.map(f => ({...f, selectedAuto: true}))
+          });
+          
+          // Use auto-selected fertilizers
+          return this.dispenseFertilizers();
+        }
+        
+        return false;
+      }
+      
+      // Dispense each fertilizer sequentially
+for (const fert of selectedFertilizers) {
+  if (!this.state.active) {
+    autoDosingLogger.warn('Auto-dosing deactivated during dispensing');
+    break;
   }
-  
-  // Unregister a client
-  unregisterClient(clientId) {
-    this.state.clients.delete(clientId);
-    autoDosingLogger.info(`Client ${clientId} unregistered from auto-dosing updates (${this.state.clients.size} remaining)`);
+
+  // CRITICAL FIX: Debug logging
+  autoDosingLogger.info(`Dispensing fertilizer ${fert.name} (${fert.id}), amount: ${fert.amount}mL`);
+
+  // Find fertilizer actuator
+  const fertilizer = await Actuator.findOne({ id: fert.id });
+
+  if (!fertilizer) {
+    autoDosingLogger.error(`Fertilizer ${fert.id} not found in database`);
+    continue;
   }
-  
-  // Update EC reading
-  updateECReading(ecValue) {
-    if (ecValue !== this.state.currentEC) {
-      this.updateState({ currentEC: ecValue });
-      autoDosingLogger.info(`Auto-dosing EC updated: ${ecValue}`);
+
+  // Calculate run time based on flow rate (no extra time added)
+  const flowRate = fertilizer.flowRate || 60; // mL/min
+  const flowRatePerSecond = flowRate / 60;
+  const runTimeMs = (fert.amount / flowRatePerSecond) * 1000; // Only real duration
+  const duration = Math.round(runTimeMs/1000);
+
+  // Note: startActivityLog will be called by updateStatus when setting status to 'active'
+  // Activate pump
+  await actuatorController.updateStatus(fert.id, {
+    status: 'active',
+    mode: 'manual',
+    dispensingAmount: fert.amount,
+    actualAmount: fert.amount, // Add actualAmount to prevent flow rate override
+    triggeredBy: 'system'
+  });
+
+  autoDosingLogger.info(`Dispensing for ${Math.round(runTimeMs/1000)} seconds (${fert.amount}mL at ${flowRate}mL/min)`);
+
+  // Wait for dispensing to complete
+  await new Promise(resolve => setTimeout(resolve, runTimeMs));
+
+  // Note: endActivityLog will be called by updateStatus when setting status to 'idle'
+  // Store successful dispensing record temporarily (for performance)
+  this.storeAutoDosingRecord(fert.id, fert.amount, duration, this.state.currentCycle, fert.amount);
+
+  // Stop pump
+  await actuatorController.updateStatus(fert.id, {
+    status: 'idle',
+    mode: 'manual',
+    actualAmount: fert.amount, // Add actualAmount to prevent flow rate override in endActivityLog
+    triggeredBy: 'system'
+  });
+
+  // Wait between fertilizers
+  if (this.state.active && selectedFertilizers.indexOf(fert) < selectedFertilizers.length - 1) {
+    autoDosingLogger.info(`Waiting 5 seconds between fertilizers`);
+    await new Promise(resolve => setTimeout(resolve, 5000));
+  }
+}
+      
+      autoDosingLogger.info('All fertilizers dispensed successfully');
+      return true;
+    } catch (error) {
+      autoDosingLogger.error(`Dispensing error: ${error.message}`);
+      
+      // Stop any active pumps
+      try {
+        const actuatorController = this.getActuatorController();
+        const activePumps = await Actuator.find({ 
+          type: 'fertilizer-pump',
+          status: 'active'
+        });
+        
+        autoDosingLogger.info(`Emergency stop for ${activePumps.length} active pumps after error`);
+        
+        for (const pump of activePumps) {
+          // End activity log for emergency stop
+          await actuatorController.endActivityLog(pump.id).catch(() => {});
+          await actuatorController.updateStatus(pump.id, {
+            status: 'idle',
+            mode: 'manual',
+            triggeredBy: 'system'
+          }).catch(err => autoDosingLogger.error(`Failed to stop pump ${pump.id}: ${err.message}`));
+        }
+      } catch (stopError) {
+        autoDosingLogger.error(`Error during emergency stop: ${stopError.message}`);
+      }
+      
+      throw error;
     }
   }
   
-  // Check if system should execute a dosing cycle
-  canDoseNow() {
-    // Don't dose if not active
-    if (!this.state.active) return false;
-    
-    // Don't dose if already dispensing
-    if (this.state.dispensingInProgress) return false;
-    
-    // Don't dose if in mixing phase
-    if (this.state.inMixingPhase) return false;
-    
-    return true;
+  // Get status for API
+  getAutoDosingStatus() {
+    return {
+      active: this.state.active,
+      targetEC: this.state.targetEC,
+      currentEC: this.state.currentEC,
+      currentCycle: this.state.currentCycle,
+      maxCycles: this.state.maxCycles,
+      dispensing: this.state.dispensing,
+      mixing: this.state.mixing,
+      targetReached: this.state.currentEC !== null && 
+                    this.state.targetEC !== null && 
+                    (this.state.targetEC - this.state.currentEC) <= this.state.tolerance
+    };
   }
 }
 
 // Create singleton instance
-const autodosingManager = new AutoDosingManager();
-
-// Set the manager in websocket service to avoid circular dependency
-if (typeof websocketService.setAutoDosingManager === 'function') {
-  websocketService.setAutoDosingManager(autodosingManager);
-} else {
-  autoDosingLogger.error('setAutoDosingManager function not available in websocket service');
-}
-
-module.exports = autodosingManager;
+const autoDosingManager = new AutoDosingManager();
+module.exports = autoDosingManager;

@@ -1,3 +1,5 @@
 node_modules
 .env
-backend\machine learning models\lettuce_growth_model.keras
+backend/machine learning models/
+plant-images
+machine-learning-models

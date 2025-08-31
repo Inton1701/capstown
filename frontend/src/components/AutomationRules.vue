@@ -414,15 +414,10 @@ const addRule = async () => {
     // Always enable until condition for On/Off actions
     newRule.value.untilConditionEnabled = true;
     
-    console.log('Using condition-based termination:', {
-      trigger: newRule.value.untilTrigger,
-      condition: newRule.value.untilCondition,
-      value: newRule.value.untilValue
-    });
   } else {
     // No termination for other actions like Release solutions
     newRule.value.untilConditionEnabled = false;
-    console.log('No termination needed for this action');
+
   }
   
   try {
@@ -434,7 +429,7 @@ const addRule = async () => {
       
       // If the rule was originally enabled, re-enable it
       if (originalRuleState.value) {
-        console.log('Re-enabling rule after edit');
+
         await toggleRuleStatus(editingRuleId.value);
       }
     } else {
@@ -464,7 +459,7 @@ const editRule = (rule) => {
   
   // Automatically disable the rule while editing
   if (rule.enabled) {
-    console.log('Temporarily disabling rule while editing');
+
     toggleRuleStatus(rule._id)
       .then(() => {
         // After toggling, continue with edit mode
@@ -563,7 +558,6 @@ const toggleRuleStatus = async (id) => {
   isLoading.value = true;
   
   try {
-    console.log(`Toggling rule status for ID: ${id} using fetch API`);
     
     // Use the basic fetch API instead of axios for more reliability
     const response = await fetch(`${API_URL}/rules/${id}/toggle`, {
@@ -575,21 +569,21 @@ const toggleRuleStatus = async (id) => {
       body: JSON.stringify({}), // Empty payload
     });
     
-    console.log(`Response status: ${response.status}`);
+
     
     if (!response.ok) {
       throw new Error(`Server returned ${response.status}: ${response.statusText}`);
     }
     
     const data = await response.json();
-    console.log('Response data:', data);
+
     
     if (data.success) {
       // Update UI immediately
       const index = rules.value.findIndex(r => r._id === id);
       if (index !== -1) {
         rules.value[index].enabled = data.data.enabled;
-        console.log(`Updated rule status in UI: ${data.data.enabled}`);
+
       }
       
       // Refresh all rules in the background

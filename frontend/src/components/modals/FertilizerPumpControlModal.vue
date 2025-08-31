@@ -285,6 +285,9 @@ const props = defineProps({
 
 const emit = defineEmits(['close', 'save']);
 
+// Add API URL constant
+const API_URL = process.env.VUE_APP_API_URL || 'http://localhost:5000';
+
 // Tab control
 const activeTab = ref('settings');
 
@@ -302,7 +305,7 @@ const pumpState = ref({
 
 // Update the toggle handler to be more explicit and add debug logging
 const handleToggle = () => {
-  console.log('Toggle pump enabled state:', pumpState.value.enabled);
+
   // No need to reset flowRate, just update the enabled state
 };
 
@@ -327,19 +330,51 @@ const testPump = async () => {
   pumpState.value.status = newStatus;
   pumpState.value.testMode = isTestMode;
   
-  // Create settings object
+  // CRITICAL FIX: Create comprehensive settings object for test mode
   const testSettings = {
-    ...props.actuator,
     id: pumpState.value.id,
+    name: props.actuator.name,
+    type: 'fertilizer-pump',
     status: newStatus,
-    flowRate: pumpState.value.flowRate,
+    mode: 'manual', // Ensure it's in manual mode for test
+    enabled: pumpState.value.enabled,
+    flowRate: Number(pumpState.value.flowRate),
     nutrientType: pumpState.value.nutrientType,
     testMode: true,
-    duration: newStatus === 'active' ? 5 : 0
+    duration: newStatus === 'active' ? 5 : 0,
+    triggeredBy: 'user',
+    dispensingType: 'manual',
+    overrideScheduler: true // Override scheduler protection
   };
+    console.log('🧪 Test pump settings:', testSettings);
   
-  // Emit the save event to update the database
-  emit('save', testSettings);
+  // CRITICAL FIX: Use special fertilizer pump endpoint
+  try {
+    const response = await fetch(`${API_URL}/actuators/${pumpState.value.id}/fertilizer/manual`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(testSettings)
+    });
+
+    if (!response.ok) {
+      throw new Error(`HTTP error! status: ${response.status}`);
+    }
+
+    const result = await response.json();
+    if (result.success) {
+      console.log('✅ Test pump updated successfully');
+    } else {      throw new Error(result.message || 'Failed to update pump');
+    }
+  } catch (error) {
+    console.error('❌ Error updating test pump:', error);
+    showNotification('Failed to control pump. Please try again.', 'error');
+    
+    // Revert local state on error
+    pumpState.value.status = pumpState.value.status === 'active' ? 'idle' : 'active';
+    pumpState.value.testMode = !pumpState.value.testMode;
+  }
 };
 
 // Clean up stop test function
@@ -388,8 +423,7 @@ const saveNutrientName = async () => {
   }
 
   try {
-    console.log(`Saving nutrient type: "${pumpState.value.nutrientType}" for pump ID: ${pumpState.value.id}`);
-    
+ 
     // Create a complete settings object with explicit required fields
     const settings = {
       ...props.actuator,
@@ -398,7 +432,7 @@ const saveNutrientName = async () => {
       type: 'fertilizer-pump' // Always include the type for proper backend handling
     };
     
-    console.log('Emitting save event with settings:', settings);
+
     
     // Emit the save event
     emit('save', settings);
@@ -406,7 +440,6 @@ const saveNutrientName = async () => {
     // Exit edit mode
     isEditingName.value = false;
     
-    console.log('Nutrient name save requested');
   } catch (error) {
     console.error('Failed to save nutrient name:', error);
     alert('Failed to save nutrient name. Please try again.');
@@ -424,7 +457,7 @@ const saveChanges = async () => {
   isEditingName.value = false;
 
   try {
-    console.log('Saving pump changes with enabled:', pumpState.value.enabled);
+
     
     // Create comprehensive settings object with all fields including enabled
     const settings = {
@@ -437,7 +470,7 @@ const saveChanges = async () => {
       type: 'fertilizer-pump'
     };
     
-    console.log('Final settings to save:', settings);
+
     
     // Emit save event with complete settings
     emit('save', settings);
@@ -461,30 +494,21 @@ const saveChanges = async () => {
 
 // Update the onMounted function to better log startup values
 onMounted(() => {
-  console.log('FertilizerPumpControlModal mounting with props:', {
-    id: props.actuator.id,
-    name: props.actuator.name,
-    type: props.actuator.type,
-    nutrientType: props.actuator.nutrientType,
-    flowRate: props.actuator.flowRate
-  });
-  
+  console.log('🧪 Fertilizer pump modal mounted for:', props.actuator?.name, props.actuator?.id);
+  console.log('🧪 Initial actuator data:', props.actuator);
+
   // Set initial state
   pumpState.value = {
     isActive: props.actuator.status === 'active',
     enabled: props.actuator.enabled === undefined ? (props.actuator.status === 'active') : props.actuator.enabled,
     status: props.actuator.status || 'idle',
-    flowRate: Number(props.actuator.flowRate || 0),
+    flowRate: Number(props.actuator.flowRate || 60), // Default to 60 if not set
     id: props.actuator.id,
     nutrientType: props.actuator.nutrientType || '',
     testMode: false // Initialize test mode as false
   };
   
-  console.log('Initialized pumpState with:', {
-    id: pumpState.value.id,
-    nutrientType: pumpState.value.nutrientType,
-    flowRate: pumpState.value.flowRate
-  });
+  console.log('🧪 Initial pump state:', pumpState.value);
 
   const modalElement = document.getElementById('fertilizerPumpModal');
   if (modalElement) {
@@ -527,7 +551,7 @@ const getStageStatus = (index) => {
   return 'Not Started';
 };
 
-const runCalibrationStage = (index) => {
+const runCalibrationStage = async (index) => {
   const stage = calibrationStages.value[index];
   
   // If this stage is already running, stop it
@@ -553,19 +577,54 @@ const runCalibrationStage = (index) => {
   stage.isRunning = true;
   calibrationTimeLeft.value = 30;
   
-  // Create settings object for this calibration stage
+  // CRITICAL FIX: Create settings object for calibration stage using special endpoint
   const testSettings = {
-    ...props.actuator,
     id: pumpState.value.id,
+    name: props.actuator.name,
+    type: 'fertilizer-pump',
     status: 'active',
+    mode: 'manual',
+    enabled: pumpState.value.enabled,
     flowRate: stage.power, // Use the stage's power level
     nutrientType: pumpState.value.nutrientType,
     testMode: true,
-    duration: 30
+    duration: 30,
+    triggeredBy: 'user',
+    dispensingType: 'calibration',
+    overrideScheduler: true
   };
   
-  // Emit the save event to update the database
-  emit('save', testSettings);
+  console.log(`🔬 Calibration stage ${index + 1} settings:`, testSettings);
+  
+  // Use special fertilizer pump endpoint for calibration
+  try {
+    const response = await fetch(`${API_URL}/actuators/${pumpState.value.id}/fertilizer/manual`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(testSettings)
+    });
+
+    if (!response.ok) {
+      throw new Error(`HTTP error! status: ${response.status}`);
+    }
+
+    const result = await response.json();
+    if (!result.success) {
+      throw new Error(result.message || 'Failed to start calibration stage');
+    }
+    
+    console.log(`✅ Calibration stage ${index + 1} started successfully`);
+  } catch (fetchError) {
+    console.error('Failed to start calibration stage via API:', fetchError);
+    showNotification('Failed to start calibration test. Please try again.', 'error');
+    
+    // Reset stage on error
+    stage.isRunning = false;
+    currentStage.value = -1;
+    return;
+  }
   
   // Start the countdown timer
   calibrationTimer.value = setInterval(() => {
@@ -578,7 +637,7 @@ const runCalibrationStage = (index) => {
   }, 1000);
 };
 
-const stopCalibrationStage = (index) => {
+const stopCalibrationStage = async (index) => {
   const stage = calibrationStages.value[index];
   stage.isRunning = false;
   clearInterval(calibrationTimer.value);
@@ -586,19 +645,49 @@ const stopCalibrationStage = (index) => {
   // Mark the test as completed when it finishes or is stopped
   stage.testCompleted = true;
   
-  // Stop the pump
+  // CRITICAL FIX: Stop the pump using special fertilizer endpoint
   const stopSettings = {
-    ...props.actuator,
     id: pumpState.value.id,
+    name: props.actuator.name,
+    type: 'fertilizer-pump',
     status: 'idle',
+    mode: 'manual',
+    enabled: pumpState.value.enabled,
     flowRate: 0,
     nutrientType: pumpState.value.nutrientType,
     testMode: true,
-    duration: 0
+    duration: 0,
+    triggeredBy: 'user',
+    dispensingType: 'calibration'
   };
   
-  // Emit the save event to update the database
-  emit('save', stopSettings);
+  console.log(`🛑 Stopping calibration stage ${index + 1}`);
+  
+  // Use special fertilizer pump endpoint to stop calibration
+  try {
+    const response = await fetch(`${API_URL}/actuators/${pumpState.value.id}/fertilizer/manual`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(stopSettings)
+    });
+
+    if (!response.ok) {
+      throw new Error(`HTTP error! status: ${response.status}`);
+    }
+
+    const result = await response.json();
+    if (result.success) {
+      console.log(`✅ Calibration stage ${index + 1} stopped successfully`);
+    } else {
+      throw new Error(result.message || 'Failed to stop calibration stage');
+    }
+  } catch (fetchError) {
+    console.error('Failed to stop calibration stage via API:', fetchError);
+    // Fallback to emit method
+    emit('save', stopSettings);
+  }
 };
 
 // Add a new method to save stage flow rate
@@ -635,7 +724,7 @@ const averageFlowRate = computed(() => {
   return (totalMeasured / calibrationStages.value.length) * 2;
 });
 
-const saveCalibration = () => {
+const saveCalibration = async () => {
   if (!hasCompletedCalibration.value) return;
   
   // Set the computed flow rate as a Number to ensure proper handling
@@ -644,15 +733,59 @@ const saveCalibration = () => {
   // Update pump state with new flow rate
   pumpState.value.flowRate = newFlowRate;
   
-  // Save settings with the new flow rate (ensure it's a number)
-  emit('save', {
-    ...props.actuator,
+  // CRITICAL FIX: Save settings with the new flow rate using special endpoint
+  const calibrationSettings = {
     id: pumpState.value.id,
-    flowRate: newFlowRate
-  });
+    name: props.actuator.name,
+    type: 'fertilizer-pump',
+    status: pumpState.value.status,
+    mode: 'manual',
+    enabled: pumpState.value.enabled,
+    flowRate: newFlowRate,
+    nutrientType: pumpState.value.nutrientType,
+    triggeredBy: 'user',
+    dispensingType: 'calibration_save'
+  };
   
-  // Switch back to settings tab
-  activeTab.value = 'settings';
+  console.log('🔬 Saving calibration with new flow rate:', newFlowRate);
+  
+  try {
+    const response = await fetch(`${API_URL}/actuators/${pumpState.value.id}/fertilizer/manual`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(calibrationSettings)
+    });
+
+    if (!response.ok) {
+      throw new Error(`HTTP error! status: ${response.status}`);
+    }
+
+    const result = await response.json();
+    if (result.success) {
+      console.log('✅ Calibration saved successfully');
+      showNotification(`Calibration completed! New flow rate: ${newFlowRate.toFixed(1)} mL/min`, 'success');
+      
+      // Switch back to settings tab
+      activeTab.value = 'settings';
+    } else {
+      throw new Error(result.message || 'Failed to save calibration');
+    }
+  } catch (fetchError) {
+    console.error('Failed to save calibration via API:', fetchError);
+    showNotification('Failed to save calibration. Please try again.', 'error');
+    
+    // Fallback to emit method
+    emit('save', {
+      ...props.actuator,
+      id: pumpState.value.id,
+      flowRate: newFlowRate
+    });
+    
+    // Switch back to settings tab
+    activeTab.value = 'settings';
+  }
 };
 
 // Clean up timers when component unmounts
@@ -703,7 +836,7 @@ const startDosing = async () => {
     // Calculate duration in seconds
     const duration = parseFloat(calculateDoseTime.value);
     if (isNaN(duration) || duration <= 0) {
-      alert('Invalid dose amount or flow rate');
+      showNotification('Invalid dose amount or flow rate', 'error');
       return;
     }
     
@@ -713,20 +846,49 @@ const startDosing = async () => {
     doseStartTime.value = Date.now();
     doseEndTime.value = doseStartTime.value + (duration * 1000);
     
-    // Create settings object for manual dosing
+    // CRITICAL FIX: Create minimal settings object for manual dosing
     const doseSettings = {
-      ...props.actuator,
       id: pumpState.value.id,
-      status: 'active',
-      flowRate: pumpState.value.flowRate,
-      nutrientType: pumpState.value.nutrientType,
+      name: props.actuator.name,
       type: 'fertilizer-pump',
+      status: 'active',
+      mode: 'manual',
+      enabled: pumpState.value.enabled,
+      flowRate: Number(pumpState.value.flowRate),
+      nutrientType: pumpState.value.nutrientType,
       testMode: false,
-      duration: Math.ceil(duration)
+      duration: Math.ceil(duration),
+      actualAmount: parseFloat(doseAmount.value), // Add the actual amount being dispensed
+      dispensingType: 'manual', // Mark this as manual dosing for activity log
+      triggeredBy: 'user',
+      overrideScheduler: true // Override scheduler protection
     };
+      console.log('💊 Manual dose settings:', doseSettings);
     
-    // Emit the save event to update the database
-    emit('save', doseSettings);
+    // Use special fertilizer pump endpoint for manual dosing
+    try {
+      const API_URL = process.env.VUE_APP_API_URL || 'http://localhost:5000';
+      const response = await fetch(`${API_URL}/actuators/${pumpState.value.id}/fertilizer/manual`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(doseSettings)
+      });
+
+      if (!response.ok) {
+        throw new Error(`HTTP error! status: ${response.status}`);
+      }
+
+      const result = await response.json();
+      if (!result.success) {
+        throw new Error(result.message || 'Failed to start dosing');
+      }
+    } catch (fetchError) {
+      console.error('Failed to start dosing via API:', fetchError);
+      // Fallback to emit method
+      emit('save', doseSettings);
+    }
     
     // Start the countdown timer
     doseTimer.value = setInterval(() => {
@@ -743,10 +905,11 @@ const startDosing = async () => {
     }, 100);
   } catch (error) {
     console.error('Error starting fertilizer dose:', error);
-    alert('Failed to start dosing. Please try again.');
+    showNotification('Failed to start dosing. Please try again.', 'error');
     dosing.value = false;
   }
 };
+
 
 // Fix the stopDosing function to always set status to idle, even when completed naturally
 const stopDosing = async (completed = false) => {
@@ -759,24 +922,28 @@ const stopDosing = async (completed = false) => {
     
     // Always send stop command to ensure pump is idle
     const stopSettings = {
-      ...props.actuator,
       id: pumpState.value.id,
+      name: props.actuator.name,
+      type: 'fertilizer-pump',
       status: 'idle',
+      mode: 'manual',
+      enabled: pumpState.value.enabled,
       flowRate: pumpState.value.flowRate,
       nutrientType: pumpState.value.nutrientType,
-      type: 'fertilizer-pump',
-      testMode: false
+      testMode: false,
+      duration: 0,
+      actualAmount: completed ? parseFloat(doseAmount.value) : 0, // Include amount if completed
+      dispensingType: 'manual', // Mark this as manual dosing for activity log
+      triggeredBy: 'user'
     };
     
     // Emit the save event to update the database
     emit('save', stopSettings);
     
     if (completed) {
-      console.log('Fertilizer dosing completed successfully');
       // Replace alert with in-modal notification
-      showNotification('Fertilizer dosing completed successfully');
+      showNotification(`Fertilizer dosing completed: ${doseAmount.value}mL dispensed`);
     } else {
-      console.log('Fertilizer dosing stopped manually');
       showNotification('Fertilizer dosing stopped manually', 'info');
     }
   } catch (error) {

@@ -1,21 +1,6 @@
 const mongoose = require('mongoose');
 
 const PlantSchema = mongoose.Schema({
-    health: {
-        status: {
-            type: String,
-            enum: ['success', 'warning', 'danger'],
-            default: 'success'
-        },
-        message: {
-            type: String,
-            default: 'Healthy'
-        },
-        emoji: {
-            type: String,
-            default: '🌱'
-        }
-    },
     growthStage: {
         name: {
             type: String,
@@ -27,20 +12,26 @@ const PlantSchema = mongoose.Schema({
         }
     },
     metrics: {
-        height: {
-            type: Number,
-            default: 0
-        },
-        growthRate: {
-            type: Number,
-            default: 0
-        },
         age: {
             type: Number,
             default: 0
         }
     },
-    // Add predictions field to store detailed prediction data
+    // Add growth tracking fields
+    growthTracking: {
+        startDate: {
+            type: Date,
+            default: null
+        },
+        isActive: {
+            type: Boolean,
+            default: false
+        },
+        currentDay: {
+            type: Number,
+            default: 0
+        }
+    },
     predictions: {
         stageIndex: {
             type: Number,
@@ -58,26 +49,43 @@ const PlantSchema = mongoose.Schema({
             default: 0
         }
     },
-    // Update image field to store base64 image data
+    // Add recommendations system
+    recommendations: [{
+        type: {
+            type: String,
+            enum: ['environmental', 'actuator', 'general'],
+            required: true
+        },
+        priority: {
+            type: String,
+            enum: ['low', 'medium', 'high', 'critical'],
+            default: 'medium'
+        },
+        title: String,
+        description: String,
+        action: String,
+        target: String, // actuator name or environmental parameter
+        targetValue: String,
+        reason: String,
+        timestamp: {
+            type: Date,
+            default: Date.now
+        }
+    }],
     image: {
         type: String,
         default: ''
     },
-    
-    // Add new field for image data
     imageData: {
-        type: String,  // Base64 encoded image data
+        type: String,
         default: ''
     },
-    
-    // Add field to track image format
     imageFormat: {
         type: String,
         default: 'jpeg'
     },
-    // Add image history array to store previous images and their growth stages
     imageHistory: [{
-        imageData: String,  // Base64 encoded image
+        imageData: String,
         growthStage: {
             name: String,
             color: String,

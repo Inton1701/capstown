@@ -53,7 +53,39 @@ const actuatorSchema = new mongoose.Schema({
     isPartOfSequence: { type: Boolean, default: false },
     sequencePosition: { type: Number, default: 0 },
     totalInSequence: { type: Number, default: 0 },
-    dispensingDelay: { type: Number, default: 0 } // Delay in seconds between fertilizers
+    dispensingDelay: { type: Number, default: 0 }, // Delay in seconds between fertilizers
+
+    // Activity logging
+activityLog: [{
+    startTime: { type: Date, required: true },
+    endTime: { type: Date, default: null },
+    duration: { type: Number, default: null }, // Duration in seconds
+    amountDispensed: { type: Number, default: null }, // in mL for pumps
+    flowRate: { type: Number, default: null }, // mL/min at time of operation
+    description: { type: String, required: true },
+    type: { type: String, enum: ['manual', 'auto', 'test', 'fertilizer', 'ph', 'rule'], default: 'manual' },
+    triggeredBy: { type: String, enum: ['user', 'schedule', 'rule', 'auto-dosing'], default: 'user' },
+    mode: { type: String, enum: ['manual', 'auto', 'rule'], default: 'manual' }, // Mode when activity occurred
+    dispensingType: { type: String, enum: ['auto', 'manual'], default: 'auto' },
+    completedSuccessfully: { type: Boolean, default: true }
+}],
+
+    
+    // Current run tracking
+  currentRun: {
+    startTime: { type: Date },
+    expectedDuration: { type: Number }, // in seconds
+    expectedAmount: { type: Number }, // in mL for pumps
+    actualAmount: { type: Number }, // in mL for pumps
+    type: { type: String, enum: ['manual', 'auto', 'test', 'fertilizer', 'ph', 'rule'] },
+    dispensingType: { type: String, enum: ['auto', 'manual'] },
+    mode: { type: String, enum: ['manual', 'auto', 'rule'] }
+},
+    chillerSettings: {
+    surgeProtectionEnabled: { type: Boolean, default: true },
+    surgeProtectionDelay: { type: Number, default: 300 }, // 5 minutes in seconds
+    lastStoppedTime: { type: Date, default: null }
+  }
 }, { 
     timestamps: true,
     discriminatorKey: 'actuatorType' 

@@ -4,12 +4,28 @@ export const setupWebSocket = (url) => {
   const ws = new WebSocket(url);
   
   ws.onopen = () => {
-    console.log('WebSocket connected');
+    // Explicitly identify as frontend client
+    ws.send(JSON.stringify({ 
+      type: 'frontend_connect',
+      data: {
+        clientType: 'frontend',
+        userAgent: navigator.userAgent,
+        timestamp: Date.now()
+      }
+    }));
+    
+    // Request initial actuator states
+    ws.send(JSON.stringify({ type: 'get_actuator_states' }));
   };
   
   ws.onmessage = (event) => {
     try {
       const message = JSON.parse(event.data);
+      
+      // Handle connection acknowledgment
+      if (message.type === 'connection') {
+        return;
+      }
       
       if (message.type === 'actuator_update') {
         // Dispatch an event that components can listen for
@@ -18,18 +34,53 @@ export const setupWebSocket = (url) => {
         });
         window.dispatchEvent(updateEvent);
       }
+      // Handle initial actuator states
+      else if (message.type === 'initial_actuator_states') {
+        // Dispatch an event with all initial actuator states
+        const initialStateEvent = new CustomEvent('initial-actuator-states', {
+          detail: message.data
+        });
+        window.dispatchEvent(initialStateEvent);
+      }
+      // Handle fertilizer progress updates
+      else if (message.type === 'fertilizer_progress') {
+        const fertilizerEvent = new CustomEvent('fertilizer-progress', {
+          detail: message.data
+        });
+        window.dispatchEvent(fertilizerEvent);
+      }
+      // Handle sensor updates
+      else if (message.type === 'sensor_update') {
+        const sensorEvent = new CustomEvent('sensor_update', {
+          detail: message.data
+        });
+        window.dispatchEvent(sensorEvent);
+      }
+      // Handle air temperature and humidity updates
+      else if (message.type === 'air_temp_humidity_update') {
+        const tempHumEvent = new CustomEvent('air_temp_humidity_update', {
+          detail: message.data
+        });
+        window.dispatchEvent(tempHumEvent);
+      }
+      // Handle notifications
+      else if (message.type === 'notification') {
+        const notificationEvent = new CustomEvent('notification', {
+          detail: message.notification
+        });
+        window.dispatchEvent(notificationEvent);
+      }
     } catch (error) {
-      console.error('Error processing WebSocket message:', error);
+      // Silently handle parsing errors
     }
   };
   
   ws.onclose = () => {
-    console.log('WebSocket disconnected');
-    // Add reconnection logic if needed
+    // Connection closed
   };
   
   ws.onerror = (error) => {
-    console.error('WebSocket error:', error);
+    // Connection error
   };
   
   return ws;
@@ -44,4 +95,44 @@ export const addActuatorUpdateListener = (callback) => {
 
 export const removeActuatorUpdateListener = (callback) => {
   window.removeEventListener('actuator-update', callback);
+};
+
+export const addFertilizerProgressListener = (callback) => {
+  window.addEventListener('fertilizer-progress', (event) => {
+    callback(event.detail);
+  });
+};
+
+export const removeFertilizerProgressListener = (callback) => {
+  window.removeEventListener('fertilizer-progress', callback);
+};
+
+export const addNotificationListener = (callback) => {
+  window.addEventListener('notification', (event) => {
+    callback(event.detail);
+  });
+};
+
+export const removeNotificationListener = (callback) => {
+  window.removeEventListener('notification', callback);
+};
+
+export const addSensorUpdateListener = (callback) => {
+  window.addEventListener('sensor_update', (event) => {
+    callback(event.detail);
+  });
+};
+
+export const removeSensorUpdateListener = (callback) => {
+  window.removeEventListener('sensor_update', callback);
+};
+
+export const addTempHumidityUpdateListener = (callback) => {
+  window.addEventListener('air_temp_humidity_update', (event) => {
+    callback(event.detail);
+  });
+};
+
+export const removeTempHumidityUpdateListener = (callback) => {
+  window.removeEventListener('air_temp_humidity_update', callback);
 };

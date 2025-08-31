@@ -12,6 +12,7 @@ const { initializeAutoDosing } = require('./services/autoDosing');
 const fs = require('fs');
 const path = require('path');
 const { ensurePythonServerRunning } = require('./services/pythonBridge');
+require('dotenv').config();
 
 // Initialize express
 const app = express();
@@ -19,7 +20,12 @@ const server = http.createServer(app);
 
 // Enable CORS with specific configuration
 app.use(cors({
-    origin: ['http://localhost:8080', 'http://192.168.254.185:8080', '*'],
+    origin: [
+        'http://localhost:8080',
+        'http://192.168.1.8:8080', // Add your frontend URL explicitly
+        process.env.VUE_NET_URL,
+        `http://${process.env.VUE_NET_URL?.replace('http://', '') || ''}`
+    ].filter(Boolean),
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'Accept'],
     credentials: true,
@@ -32,10 +38,8 @@ connectDB()
         console.log('MongoDB connection established');
         try {
             await initializeActuators();
-            console.log('Actuators initialized successfully');
             
-            await initializeSensors();
-            console.log('Sensors initialized successfully');
+        
             
             initializeAutoDosing();
             
@@ -64,27 +68,7 @@ app.use(express.urlencoded({ extended: true }));
 app.use(bodyParser.json());
 app.use(bodyParser.urlencoded({ extended: true }));
 
-// Add improved request logging middleware
-app.use((req, res, next) => {
-  const startTime = Date.now();
-  console.log(`[${new Date().toISOString()}] BEGIN ${req.method} ${req.url}`);
-  
-  // Track response
-  const originalSend = res.send;
-  res.send = function(body) {
-    const duration = Date.now() - startTime;
-    console.log(`[${new Date().toISOString()}] END ${req.method} ${req.url} - Status: ${res.statusCode} (${duration}ms)`);
-    return originalSend.call(this, body);
-  };
-  
-  next();
-});
 
-// Add request logging middleware
-app.use((req, res, next) => {
-  console.log(`[${new Date().toISOString()}] ${req.method} ${req.url}`);
-  next();
-});
 
 // Add request timeout handling middleware
 app.use((req, res, next) => {
@@ -122,9 +106,6 @@ app.use(express.static(path.join(__dirname, 'public')));
 // Initialize WebSocket services first - using the same server instance
 const websocketService = require('./services/websocket');
 websocketService.initWebSocket(server);
-
-// Then import auto-dosing manager so it can use the websocket service
-const autoDosingManager = require('./services/AutoDosingManager');
 
 // Start services
 scheduler.start();

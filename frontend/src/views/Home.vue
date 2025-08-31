@@ -9,38 +9,38 @@
 
     <div class="container py-1">
       <div class="row g-4 justify-content-center">
-        <!-- Monitoring Card -->
-        <div class="col-md-6 col-lg-4">
+        <!-- Dashboard Card (All users) -->
+        <div class="col-md-6 col-lg-4" v-if="canViewDashboard">
           <router-link to="/dashboard" class="nav-card">
             <div class="card h-100">
               <div class="card-body text-center">
                 <div class="icon-wrapper">
                   <i class="fas fa-desktop"></i>
                 </div>
-                <h3 class="card-title">Monitoring</h3>
+                <h3 class="card-title">Dashboard & Monitoring</h3>
                 <p class="card-text">Real-time system monitoring and control dashboard</p>
               </div>
             </div>
           </router-link>
         </div>
 
-        <!-- Automation & Sensors Card -->
-        <div class="col-md-6 col-lg-4">
+        <!-- Automation & Sensors Card (Based on permissions) -->
+        <div class="col-md-6 col-lg-4" v-if="canControlActuators">
           <router-link to="/automation" class="nav-card">
             <div class="card h-100">
               <div class="card-body text-center">
                 <div class="icon-wrapper">
                   <i class="fas fa-microchip"></i>
                 </div>
-                <h3 class="card-title">Automation & Sensors</h3>
+                <h3 class="card-title">Automation Rules & Sensors</h3>
                 <p class="card-text">Configure system automations and sensor settings</p>
               </div>
             </div>
           </router-link>
         </div>
 
-        <!-- Historical Data Card -->
-        <div class="col-md-6 col-lg-4">
+        <!-- Historical Data Card (Based on permissions) -->
+        <div class="col-md-6 col-lg-4" v-if="canViewHistory">
           <router-link to="/history" class="nav-card">
             <div class="card h-100">
               <div class="card-body text-center">
@@ -54,38 +54,38 @@
           </router-link>
         </div>
 
-        <!-- Scheduling Card -->
-        <div class="col-md-6 col-lg-4">
-          <router-link to="/schedule" class="nav-card">
-            <div class="card h-100">
-              <div class="card-body text-center">
-                <div class="icon-wrapper">
-                  <i class="fas fa-calendar-alt"></i>
-                </div>
-                <h3 class="card-title">Scheduling</h3>
-                <p class="card-text">Manage system schedules and automations</p>
-              </div>
-            </div>
-          </router-link>
-        </div>
-
-        <!-- Analytics Card -->
-        <div class="col-md-6 col-lg-4">
+        <!-- Analytics Card (Based on permissions) -->
+        <div class="col-md-6 col-lg-4" v-if="canAccessAnalytics">
           <router-link to="/analytics" class="nav-card">
             <div class="card h-100">
               <div class="card-body text-center">
                 <div class="icon-wrapper">
-                  <i class="fas fa-microscope"></i>
+                  <i class="fas fa-chart-bar"></i>
                 </div>
-                <h3 class="card-title">Analytics</h3>
-                <p class="card-text">Advanced analytics and growth insights</p>
+                <h3 class="card-title">System Analytics</h3>
+                <p class="card-text">Analyze system and devices' performance</p>
               </div>
             </div>
           </router-link>
         </div>
 
-        <!-- Settings Card -->
-        <div class="col-md-6 col-lg-4">
+        <!-- Users Management Card (Admin and Co-admin only) -->
+        <div class="col-md-6 col-lg-4" v-if="canManageUsers">
+          <router-link to="/users" class="nav-card">
+            <div class="card h-100">
+              <div class="card-body text-center">
+                <div class="icon-wrapper">
+                  <i class="fas fa-users"></i>
+                </div>
+                <h3 class="card-title">Users</h3>
+                <p class="card-text">Manage user accounts and permissions</p>
+              </div>
+            </div>
+          </router-link>
+        </div>
+
+        <!-- Settings Card (Admin only) -->
+        <div class="col-md-6 col-lg-4" v-if="canAccessSettings">
           <router-link to="/settings" class="nav-card">
             <div class="card h-100">
               <div class="card-body text-center">
@@ -102,21 +102,45 @@
     </div>
   </div>
 </template>
-
 <script setup>
-import { computed } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { computed, onMounted } from 'vue'
+import { useAuth } from '@/composables/useAuth'
 
-const route = useRoute()
-const router = useRouter()
+const { 
+  canManageUsers, 
+  canAccessSettings, 
+  canControlActuators, 
+  canAccessAnalytics,
+  canViewDashboard,
+  canViewHistory,
+  currentUser,
+  hasPermission
+} = useAuth()
 
-const isHomePage = computed(() => route.path === '/')
-
-const goHome = () => {
-  router.push('/')
-}
+onMounted(() => {
+  // Debug current user data
+  console.log('=== DEBUG USER DATA ===')
+  console.log('Current user:', currentUser.value)
+  console.log('Current user type:', typeof currentUser.value)
+  console.log('Current user permissions:', currentUser.value?.permissions)
+  console.log('localStorage authToken:', localStorage.getItem('authToken'))
+  console.log('localStorage currentUser:', localStorage.getItem('currentUser'))
+  
+  // Test hasPermission directly
+  console.log('=== TESTING PERMISSIONS ===')
+  console.log('hasPermission canControlActuators:', hasPermission('canControlActuators'))
+  console.log('hasPermission canManageUsers:', hasPermission('canManageUsers'))
+  console.log('hasPermission canAccessAnalytics:', hasPermission('canAccessAnalytics'))
+  
+  console.log('=== COMPUTED PERMISSIONS ===')
+  console.log('canViewDashboard:', canViewDashboard.value)
+  console.log('canControlActuators:', canControlActuators.value)
+  console.log('canAccessAnalytics:', canAccessAnalytics.value)
+  console.log('canViewHistory:', canViewHistory.value)
+  console.log('canManageUsers:', canManageUsers.value)
+  console.log('canAccessSettings:', canAccessSettings.value)
+})
 </script>
-
 <style scoped>
 .home-container {
   min-height: 100vh;

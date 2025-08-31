@@ -36,8 +36,6 @@ const disableAutoDosing = () => {
   if (global.autoDoseConfig) {
     global.autoDoseConfig.enabled = false;
   }
-  
-  console.log('Auto-dosing disabled');
 };
 
 // Function to calculate fertilizer amount for a target EC increase

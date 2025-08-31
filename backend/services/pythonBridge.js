@@ -24,7 +24,6 @@ function ensurePythonServerRunning() {
             .catch(() => {
                 // Server not running, start it if not already starting
                 if (serverStarting) {
-                    console.log('Python server is already starting...');
                     // Wait for server to finish starting
                     const checkInterval = setInterval(() => {
                         checkServerHealth()
@@ -38,8 +37,6 @@ function ensurePythonServerRunning() {
                     }, 1000);
                     return;
                 }
-
-                console.log('Starting Python model server...');
                 serverStarting = true;
 
                 // Make sure Python script directory exists
@@ -68,7 +65,6 @@ function ensurePythonServerRunning() {
                         .then(() => {
                             clearInterval(checkInterval);
                             serverStarting = false;
-                            console.log('Python server started successfully');
                             resolve();
                         })
                         .catch(() => {
@@ -105,9 +101,6 @@ async function analyzePlantImage(imageBuffer) {
     try {
         // Ensure Python server is running
         await ensurePythonServerRunning();
-        
-        console.log('Sending image to Python model server for analysis...');
-        
         const formData = new FormData();
         formData.append('image', imageBuffer, {
             filename: 'plant_image.jpg',
@@ -123,11 +116,6 @@ async function analyzePlantImage(imageBuffer) {
         });
         
         if (response.data && response.data.success) {
-            console.log('Successfully received prediction from Python model:', {
-                growth_stage: response.data.growth_stage,
-                confidence: response.data.confidence,
-                process_time_ms: response.data.process_time_ms
-            });
             return response.data;
         } else {
             throw new Error(response.data?.error || 'Unknown error from Python server');
@@ -141,7 +129,6 @@ async function analyzePlantImage(imageBuffer) {
 // Cleanup on process exit
 process.on('exit', () => {
     if (serverProcess) {
-        console.log('Shutting down Python server...');
         serverProcess.kill();
     }
 });

@@ -268,9 +268,11 @@ const localState = ref({
   testMode: false // Track test mode explicitly
 });
 
-// Initialize state when actuator changes
+// Initialize state when actuator changes - but preserve testMode if it's running
 watchEffect(() => {
   if (props.actuator) {
+    const wasTestMode = localState.value.testMode; // Preserve current test mode
+    
     localState.value = {
       isActive: props.actuator.status === 'active',
       enabled: props.actuator.enabled === undefined ? (props.actuator.status === 'active') : props.actuator.enabled,
@@ -279,10 +281,11 @@ watchEffect(() => {
       id: props.actuator.id,
       direction: props.actuator.direction,
       calibrationFactor: props.actuator.calibrationFactor || 1.0,
-      testMode: false // Always reset test mode when actuator changes
+      testMode: wasTestMode // Preserve the test mode state instead of always resetting to false
     };
   }
 });
+
 
 // Toggle only changes enabled, not status
 const handleToggle = (event) => {
@@ -300,7 +303,7 @@ const testButtonIcon = computed(() => {
 
 // Add an explicit function to handle the modal closing
 const handleModalClose = () => {
-  console.log('Modal closing - stopping any test operation');
+
   stopTestIfRunning();
   
   // Also stop any calibration or dosing
@@ -336,7 +339,10 @@ const testPump = async () => {
     direction: localState.value.direction,
     type: 'ph-pump',
     testMode: true,
-    duration: isTestMode ? 5 : 0
+    duration: isTestMode ? 5 : 0,
+    actualAmount: isTestMode ? 0.5 : 0, // Small test amount
+    dispensingType: 'manual',
+    triggeredBy: 'user'
   };
   
   // Emit the save event to update the database
@@ -346,7 +352,7 @@ const testPump = async () => {
 // Unified function to stop test mode
 const stopTestIfRunning = () => {
   if (localState.value.testMode && localState.value.status === 'active') {
-    console.log('Stopping active test mode');
+
     
     // Create settings object to stop the test
     const stopSettings = {
@@ -474,7 +480,10 @@ const runCalibrationStage = (index) => {
     direction: localState.value.direction,
     type: 'ph-pump',
     testMode: true,
-    duration: 30
+    duration: 30,
+    actualAmount: 0.5, // Small test amount
+    dispensingType: 'calibration',
+    triggeredBy: 'user'
   };
   
   // Emit the save event to update the database
@@ -508,7 +517,10 @@ const stopCalibrationStage = (index) => {
     direction: localState.value.direction,
     type: 'ph-pump',
     testMode: true,
-    duration: 0
+    duration: 0,
+    actualAmount: 0,
+    dispensingType: 'calibration',
+    triggeredBy: 'user'
   };
   
   // Emit the save event to update the database
@@ -575,7 +587,6 @@ const calculateDoseTime = computed(() => {
   return timeSeconds.toFixed(1);
 });
 
-// Start manual dosing
 const startDosing = async () => {
   if (dosing.value || doseAmount.value <= 0 || !localState.value.enabled) return;
   
@@ -593,7 +604,7 @@ const startDosing = async () => {
     doseStartTime.value = Date.now();
     doseEndTime.value = doseStartTime.value + (duration * 1000);
     
-    // Create settings object for manual dosing
+    // Create settings object for manual dosing with actual amount and dispensing type
     const doseSettings = {
       ...props.actuator,
       id: localState.value.id,
@@ -602,7 +613,10 @@ const startDosing = async () => {
       direction: localState.value.direction,
       type: 'ph-pump',
       testMode: false,
-      duration: Math.ceil(duration)
+      duration: Math.ceil(duration),
+      actualAmount: parseFloat(doseAmount.value), // Add the actual amount being dispensed
+      dispensingType: 'manual', // Mark this as manual dosing for activity log
+      triggeredBy: 'user'
     };
     
     // Emit the save event to update the database
@@ -628,7 +642,6 @@ const startDosing = async () => {
   }
 };
 
-// Fix the stopDosing function to always set status to idle, even when completed naturally
 const stopDosing = async (completed = false) => {
   if (!dosing.value) return;
   
@@ -645,18 +658,18 @@ const stopDosing = async (completed = false) => {
       flowRate: localState.value.flowRate,
       direction: localState.value.direction,
       type: 'ph-pump',
-      testMode: false
+      testMode: false,
+      actualAmount: completed ? parseFloat(doseAmount.value) : 0, // Include amount if completed
+      dispensingType: 'manual', // Mark this as manual dosing for activity log
+      triggeredBy: 'user'
     };
     
     // Emit the save event to update the database
     emit('save', stopSettings);
     
     if (completed) {
-      console.log('pH dosing completed successfully');
-      // Replace alert with in-modal notification
-      showNotification('pH dosing completed successfully');
+      showNotification(`pH dosing completed: ${doseAmount.value}mL dispensed`);
     } else {
-      console.log('pH dosing stopped manually');
       showNotification('pH dosing stopped manually', 'info');
     }
   } catch (error) {
@@ -703,7 +716,7 @@ onMounted(() => {
     modalElement.addEventListener('hide.bs.modal', handleModalClose);
     modalElement.addEventListener('hidden.bs.modal', handleModalClose);
     
-    console.log('Added modal close event listeners for pH pump modal');
+
   } else {
     console.warn('Could not find pH pump modal element');
   }

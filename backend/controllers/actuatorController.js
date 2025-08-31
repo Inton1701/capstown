@@ -1,117 +1,999 @@
-const { Actuator, PhPump, FertilizerPump, SensorPump } = require('../models/Actuator');
-const { broadcastActuatorUpdate, broadcastFertilizerProgress } = require('../services/websocket');
+const asyncHandler = require('express-async-handler');
+const { Actuator } = require('../models/Actuator');
+const initializeActuators = require('../utils/initActuators');
+const { broadcastActuatorUpdate } = require('../services/websocket');
+const manualDosingService = require('../services/ManualDosingService');
+const autoDosingManager = require('../services/AutoDosingManager');
 
-// Add a global state to track the fertilizer dispensing process
-let fertilizerDispensingProcess = {
-  active: false,
-  stopRequested: false
-};
+const { getActuatorDefaults, getResetFields } = require('../services/ActuatorDefault');
 
-// Add an auto-dosing state object
-let autoDosingState = {
+// Track active pH pumps with their amounts
+let phPumpDispensingState = {
   active: false,
-  targetEC: null,
-  currentEC: null,
-  waterVolume: null,
-  checkInterval: null, // seconds
-  dispensingDelay: null, // seconds
-  lastCheck: null,
-  lastDispensing: null,
-  nextCheckTime: null,
-  fertilizers: [], // Array of configured fertilizers
-  recentlyActive: [], // Currently active fertilizer pumps
-  inMixingPhase: false, // Mixing phase flag
-  mixingEndTime: null, // When mixing ends
-  mixingTimeRemaining: null, // Seconds remaining in mixing
-  
-  // Test-pulse method state variables
-  testPulseActive: false,
-  testPulsePhase: null, // 'baseline', 'test-pulse', 'measuring', 'calculation', 'final-dose'
-  baselineEC: null,
-  testPulseEC: null,
-  testPulseAmount: 5, // Default 5mL test pulse
-  ecSensitivity: null, // EC change per mL
-  calculatedDose: null, // Final dose after calculation
-  phasesCompleted: []
+  activePumps: {}
 };
 
 class ActuatorController {
-  // Get status of all actuators.
-  // For sensor pumps, no schedule or auto countdown is applied.
-  async getActuatorsStatus() {
+  // Check if fertilizer dispensing is active in either service
+  isFertilizerDispensingActive() {
+    return manualDosingService.isFertilizerDispensingActive();
+  }
+
+  // Check if a specific fertilizer is currently dispensing
+  isFertilizerCurrentlyDispensing(fertilizerId) {
+    return manualDosingService.isFertilizerCurrentlyDispensing(fertilizerId);
+  }
+
+  // Check if a fertilizer is waiting to dispense
+  isFertilizerWaiting(fertilizerId) {
+    return manualDosingService.isFertilizerWaiting(fertilizerId);
+  }
+
+  // Disable the irrigation pump during fertilizer dispensing
+  async findAndDisableIrrigationPump() {
     try {
-      const actuators = await Actuator.find({});
-      const now = Date.now();
-
-      return actuators.map(actuator => {
-        const data = actuator.toObject();
-
-        // If the actuator is NOT a sensor pump and is active with a valid startTime/duration,
-        // auto-calculate the remaining time.
-        if (data.type !== 'sensor-pump' && data.status === 'active' && data.startTime && data.duration) {
-          const elapsed = (now - new Date(data.startTime).getTime()) / 1000;
-          data.remainingTime = Math.max(0, data.duration - elapsed);
-          if (data.remainingTime <= 0) {
-            // When auto run completes, update to idle.
-            this.updateStatus(data.id, { 
-              status: 'idle',
-              wasActive: true
-            }).catch(err => console.error('Error updating actuator status:', err));
-            data.status = 'idle';
-            data.remainingTime = 0;
-            data.lastRun = new Date();
-          }
-        }
-        // For sensor pumps, simply leave the status and remainingTime as is.
-        if (data.type === 'sensor-pump') {
-          data.remainingTime = data.remainingTime || 0;
-        }
-        return data;
+      const irrigationPump = await Actuator.findOne({
+        name: "Irrigation Pump",
+        type: "pump"
       });
+      
+      if (!irrigationPump) return null;
+      
+      const previousMode = irrigationPump.mode;
+      const previousStatus = irrigationPump.status;
+      
+      if (previousStatus === 'active') {
+        const updatedPump = await Actuator.findOneAndUpdate(
+          { id: irrigationPump.id },
+          { 
+            $set: { 
+              status: 'idle',
+              mode: 'rule',
+              previousMode: previousMode,
+              previousStatus: previousStatus
+            } 
+          },
+          { new: true }
+        );
+        
+        if (!updatedPump) return null;
+        
+        broadcastActuatorUpdate({
+          ...updatedPump.toObject(),
+          status: 'idle',
+          mode: 'rule',
+          previousMode: previousMode,
+          previousStatus: previousStatus,
+          disabledByFertilizer: true,
+          overrideMessage: 'Disabled during fertilizer dispensing'
+        });
+      } else {
+        await Actuator.findOneAndUpdate(
+          { id: irrigationPump.id },
+          { 
+            $set: { 
+              previousMode: previousMode,
+              previousStatus: previousStatus,
+              mode: 'rule',
+              disabledByFertilizer: true
+            } 
+          },
+          { new: true }
+        );
+        
+        broadcastActuatorUpdate({
+          ...irrigationPump.toObject(),
+          mode: 'rule',
+          previousMode: previousMode,
+          previousStatus: previousStatus,
+          disabledByFertilizer: true,
+          overrideMessage: 'Locked during fertilizer dispensing'
+        });
+      }
+      
+      return irrigationPump;
     } catch (error) {
-      console.error('Error getting actuator status:', error);
-      throw error;
+      return null;
     }
   }
 
-  // Toggle actuator status (on/off)
-  async toggleActuator(id) {
+  // Restore irrigation pump after fertilizer dispensing
+  async restoreIrrigationPumpMode() {
+    try {
+      const irrigationPump = await Actuator.findOne({
+        name: "Irrigation Pump",
+        type: "pump"
+      });
+      
+      if (!irrigationPump) return null;
+      
+      let modeToRestore = 'manual';
+      let statusToRestore = 'idle';
+      
+      if (irrigationPump.previousMode) {
+        modeToRestore = irrigationPump.previousMode;
+      }
+      
+      if (irrigationPump.previousStatus) {
+        statusToRestore = irrigationPump.previousStatus;
+      }
+      
+      const restoredPump = await Actuator.findOneAndUpdate(
+        { id: irrigationPump.id },
+        { 
+          $set: { 
+            mode: modeToRestore,
+            status: statusToRestore,
+            overrideMode: false,
+            enabled: true
+          },
+          $unset: { 
+            previousMode: "",
+            previousStatus: "", 
+            disabledByFertilizer: "",
+            overrideMessage: "",
+            triggeredByRule: ""
+          }
+        },
+        { new: true }
+      );
+      
+      if (!restoredPump) return null;
+      
+      broadcastActuatorUpdate({
+        ...restoredPump.toObject(),
+        mode: modeToRestore,
+        status: statusToRestore,
+        overrideMode: false,
+        disabledByFertilizer: false,
+        overrideMessage: null,
+        triggeredByRule: null
+      });
+      
+      return restoredPump;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  // Activate sensor pump for mixing during fertilizer dispensing
+  async findAndActivateSensorPump() {
+    try {
+      const sensorPump = await Actuator.findOne({
+        type: "sensor-pump"
+      });
+      
+      if (!sensorPump) return null;
+      
+      const previousMode = sensorPump.mode;
+      const previousStatus = sensorPump.status;
+      
+      const updatedPump = await Actuator.findOneAndUpdate(
+        { id: sensorPump.id },
+        { 
+          $set: { 
+            status: 'active',
+            mode: 'rule',
+            previousMode: previousMode,
+            previousStatus: previousStatus,
+            duration: 0,
+            remainingTime: 0,
+            disabledControls: true
+          } 
+        },
+        { new: true }
+      );
+      
+      if (!updatedPump) return null;
+      
+      broadcastActuatorUpdate({
+        ...updatedPump.toObject(),
+        status: 'active',
+        mode: 'rule',
+        previousMode: previousMode,
+        previousStatus: previousStatus,
+        activatedByFertilizer: true,
+        overrideMessage: 'Required for fertilizer mixing',
+        disabledControls: true
+      });
+      
+      return updatedPump;
+    } catch (error) {
+      try {
+        await Actuator.updateOne(
+          { type: "sensor-pump" },
+          { $set: { status: 'active' } }
+        );
+      } catch (emergencyError) {}
+      return null;
+    }
+  }
+
+  // Keep sensor pump active after fertilizer dispensing (modified behavior)
+  // IMPORTANT: This function now keeps the sensor pump ON after fertilizer dispensing
+  // completes, regardless of its initial state. This ensures continuous mixing.
+  async keepSensorPumpActive() {
+    try {
+      const sensorPump = await Actuator.findOne({
+        type: "sensor-pump"
+      });
+      
+      if (!sensorPump) return null;
+      
+      // MODIFIED: Keep sensor pump active instead of restoring previous state
+      // Remove the fertilizer-related flags but keep it running
+      try {
+        const updatedPump = await Actuator.findOneAndUpdate(
+          { id: sensorPump.id },
+          { 
+            $set: { 
+              mode: 'manual', // Set to manual mode
+              status: 'active', // Keep it active
+              overrideMode: false,
+              disabledControls: false
+            },
+            $unset: { 
+              previousMode: "",
+              previousStatus: "",
+              activatedByFertilizer: "",
+              overrideMessage: ""
+            }
+          },
+          { new: true }
+        );
+        
+        if (updatedPump) {
+          broadcastActuatorUpdate({
+            ...updatedPump.toObject(),
+            mode: 'manual',
+            status: 'active', // Broadcast as active
+            overrideMode: false,
+            activatedByFertilizer: false,
+            disabledControls: false,
+            overrideMessage: null
+          });
+          
+          return updatedPump;
+        }
+      } catch (updateError) {
+        console.error('Error keeping sensor pump active:', updateError);
+      }
+      
+      return null;
+    } catch (error) {
+      try {
+        await Actuator.updateOne(
+          { type: "sensor-pump" },
+          { $set: { status: 'idle', mode: 'manual' } }
+        );
+      } catch (emergencyError) {}
+      return null;
+    }
+  }
+
+  // NEW: Force deactivate sensor pump (for admin/maintenance purposes only)
+  async forceDeactivateSensorPump() {
+    try {
+      const sensorPump = await Actuator.findOne({
+        type: "sensor-pump"
+      });
+      
+      if (!sensorPump) return null;
+      
+      const updatedPump = await Actuator.findOneAndUpdate(
+        { id: sensorPump.id },
+        { 
+          $set: { 
+            mode: 'manual',
+            status: 'idle',
+            overrideMode: false,
+            disabledControls: false
+          },
+          $unset: { 
+            previousMode: "",
+            previousStatus: "",
+            activatedByFertilizer: "",
+            overrideMessage: ""
+          }
+        },
+        { new: true }
+      );
+      
+      if (updatedPump) {
+        broadcastActuatorUpdate({
+          ...updatedPump.toObject(),
+          mode: 'manual',
+          status: 'idle',
+          overrideMode: false,
+          activatedByFertilizer: false,
+          disabledControls: false,
+          overrideMessage: null
+        });
+      }
+      
+      return updatedPump;
+    } catch (error) {
+      console.error('Error force deactivating sensor pump:', error);
+      return null;
+    }
+  }
+
+  // Check if chiller surge protection is active
+  async checkChillerSurgeProtection(actuatorId) {
+    try {
+      const actuator = await Actuator.findOne({ id: actuatorId }, { 
+        type: 1, 
+        chillerSettings: 1 
+      }).lean();
+      
+      if (!actuator || actuator.type !== 'chiller') {
+        return { canStart: true, remainingDelay: 0 };
+      }
+
+      if (!actuator.chillerSettings?.surgeProtectionEnabled) {
+        return { canStart: true, remainingDelay: 0 };
+      }
+
+      if (actuator.chillerSettings?.lastStoppedTime) {
+        const now = Date.now();
+        const lastStopped = new Date(actuator.chillerSettings.lastStoppedTime).getTime();
+        const delayMs = (actuator.chillerSettings.surgeProtectionDelay || 300) * 1000;
+        const timeSinceStop = now - lastStopped;
+        
+        if (timeSinceStop < delayMs) {
+          const remainingDelay = Math.ceil((delayMs - timeSinceStop) / 1000);
+          const remainingMinutes = Math.ceil(remainingDelay / 60);
+          
+          return { 
+            canStart: false, 
+            remainingDelay, 
+            message: `Surge protection active - ${remainingMinutes}min remaining` 
+          };
+        }
+      }
+
+      return { canStart: true, remainingDelay: 0 };
+    } catch (error) {
+      return { canStart: true, remainingDelay: 0 };
+    }
+  }
+
+  // Get surge protection status for a chiller
+  getChillerSurgeStatus(actuator) {
+    if (actuator.type !== 'chiller') {
+      return null;
+    }
+
+    const settings = actuator.chillerSettings;
+
+    if (!settings?.surgeProtectionEnabled) {
+      return {
+        active: false,
+        disabled: true,
+        message: 'Surge protection is disabled'
+      };
+    }
+
+    if (!settings?.lastStoppedTime) {
+      return null;
+    }
+
+    const now = Date.now();
+    const lastStopped = new Date(settings.lastStoppedTime).getTime();
+    const delayMs = (settings.surgeProtectionDelay || 300) * 1000;
+    const timeSinceStop = now - lastStopped;
+
+    if (timeSinceStop < delayMs) {
+      const remainingSeconds = Math.ceil((delayMs - timeSinceStop) / 1000);
+      const remainingMinutes = Math.ceil(remainingSeconds / 60);
+      return {
+        active: true,
+        remainingSeconds,
+        remainingMinutes,
+        message: `Surge protection: ${remainingMinutes}min remaining`
+      };
+    }
+
+    return null;
+  }
+
+  // Update chiller settings
+  async updateChillerSettings(id, settings) {
     try {
       const actuator = await Actuator.findOne({ id });
-      if (!actuator) throw new Error('Actuator not found');
-
-      // Toggle status manually (sensor pumps will always remain manual)
-      actuator.status = actuator.status === 'active' ? 'idle' : 'active';
-      if (actuator.status === 'active') {
-        actuator.lastRun = new Date();
+      if (!actuator || actuator.type !== 'chiller') {
+        throw new Error('Actuator not found or not a chiller');
       }
-      await actuator.save();
-      return actuator;
+
+      const updateData = {};
+      
+      if (settings.surgeProtectionEnabled !== undefined) {
+        updateData['chillerSettings.surgeProtectionEnabled'] = settings.surgeProtectionEnabled;
+      }
+      
+      if (settings.surgeProtectionDelay !== undefined) {
+        const delay = Math.max(0, Math.min(1800, parseInt(settings.surgeProtectionDelay)));
+        updateData['chillerSettings.surgeProtectionDelay'] = delay;
+      }
+
+      const updatedActuator = await Actuator.findOneAndUpdate(
+        { id },
+        { $set: updateData },
+        { new: true }
+      );
+
+      broadcastActuatorUpdate(updatedActuator);
+      return updatedActuator;
     } catch (error) {
-      console.error('Error toggling actuator:', error);
       throw error;
     }
   }
 
-  // Update actuator settings (unchanged for now)
-  async updateSettings(id, settings) {
+  // Disable surge protection for a chiller
+  async disableChillerSurgeProtection(id) {
     try {
-      console.log('\n==== ACTUATOR SETTINGS UPDATE DEBUG ====');
-      console.log(`Updating settings for actuator: ${id}`);
-      console.log('Request payload:', JSON.stringify(settings, null, 2));
-      
-      // First, verify the actuator exists by ID
-      const existingActuator = await Actuator.findOne({ id });
-      if (!existingActuator) {
-        console.error(`❌ Actuator not found with id: ${id}`);
-        throw new Error(`Actuator not found with id: ${id}`);
+      const actuator = await Actuator.findOne({ id });
+      if (!actuator || actuator.type !== 'chiller') {
+        throw new Error('Actuator not found or not a chiller');
       }
-      console.log('✅ Found actuator:', existingActuator.id, existingActuator.type, existingActuator.name);
 
-      // Create an update object with all possible fields
+      const updatedActuator = await Actuator.findOneAndUpdate(
+        { id },
+        { 
+          $set: { 
+            'chillerSettings.surgeProtectionEnabled': false,
+            'chillerSettings.disabledAt': new Date()
+          } 
+        },
+        { new: true }
+      );
+
+      broadcastActuatorUpdate(updatedActuator);
+      
+      return {
+        success: true,
+        message: 'Surge protection disabled successfully',
+        actuator: updatedActuator
+      };
+    } catch (error) {
+      throw error;
+    }
+  }
+
+  // Enable surge protection for a chiller
+  async enableChillerSurgeProtection(id, delay = 300) {
+    try {
+      const actuator = await Actuator.findOne({ id });
+      if (!actuator || actuator.type !== 'chiller') {
+        throw new Error('Actuator not found or not a chiller');
+      }
+
+      const validatedDelay = Math.max(5, Math.min(1800, parseInt(delay)));
+
+      const updatedActuator = await Actuator.findOneAndUpdate(
+        { id },
+        { 
+          $set: { 
+            'chillerSettings.surgeProtectionEnabled': true,
+            'chillerSettings.surgeProtectionDelay': validatedDelay,
+            'chillerSettings.enabledAt': new Date()
+          },
+          $unset: {
+            'chillerSettings.disabledAt': ""
+          }
+        },
+        { new: true }
+      );
+
+      broadcastActuatorUpdate(updatedActuator);
+      
+      return {
+        success: true,
+        message: `Surge protection enabled with ${Math.ceil(validatedDelay / 60)} minute delay`,
+        actuator: updatedActuator
+      };
+    } catch (error) {
+      throw error;
+    }
+  }
+
+  // Bypass surge protection for emergency situations
+  async bypassChillerSurgeProtection(id, reason = 'Emergency bypass') {
+    try {
+      const actuator = await Actuator.findOne({ id });
+      if (!actuator || actuator.type !== 'chiller') {
+        throw new Error('Actuator not found or not a chiller');
+      }
+
+      const updatedActuator = await Actuator.findOneAndUpdate(
+        { id },
+        { 
+          $set: { 
+            'chillerSettings.bypassReason': reason,
+            'chillerSettings.bypassedAt': new Date()
+          },
+          $unset: {
+            'chillerSettings.lastStoppedTime': ""
+          }
+        },
+        { new: true }
+      );
+
+      broadcastActuatorUpdate(updatedActuator);
+      
+      return {
+        success: true,
+        message: 'Surge protection bypassed for this start cycle',
+        actuator: updatedActuator
+      };
+    } catch (error) {
+      throw error;
+    }
+  }
+
+  // Start activity log for an actuator
+  async startActivityLog(actuatorId, options = {}) {
+    try {
+      const actuator = await Actuator.findOne({ id: actuatorId });
+      if (!actuator) throw new Error('Actuator not found');
+
+      const startTime = new Date();
+      const logEntry = {
+        startTime,
+        endTime: null,
+        duration: null,
+        amountDispensed: null,
+        flowRate: actuator.flowRate || null,
+        description: options.description || `${actuator.name} activated`,
+        type: options.type || 'manual',
+        triggeredBy: options.triggeredBy || 'user',
+        dispensingType: options.dispensingType || 'auto',
+        mode: actuator.mode || 'manual'
+      };
+
+      if (options.actualAmount && options.dispensingType === 'manual') {
+        logEntry.amountDispensed = options.actualAmount;
+        logEntry.description = `${actuator.name} manual dose: ${options.actualAmount}mL`;
+      }
+
+      if (options.actualAmount && !logEntry.amountDispensed) {
+        logEntry.amountDispensed = options.actualAmount;
+      }
+
+      // SIMPLIFIED: Remove complex pause tracking, just store basic run info
+      const currentRun = {
+        startTime,
+        expectedDuration: options.duration || null,
+        expectedAmount: logEntry.amountDispensed,
+        actualAmount: options.actualAmount || null,
+        type: options.type || 'manual',
+        dispensingType: options.dispensingType || 'auto',
+        mode: actuator.mode || 'manual'
+      };
+
+      await Actuator.findOneAndUpdate(
+        { id: actuatorId },
+        { 
+          $push: { activityLog: logEntry },
+          $set: { 
+            currentRun,
+            startTime: startTime,
+            lastRun: startTime
+          }
+        }
+      );
+
+      if (actuator.type === 'ph-pump' && options.actualAmount) {
+        phPumpDispensingState.activePumps[actuatorId] = {
+          id: actuatorId,
+          name: actuator.name,
+          direction: actuator.direction,
+          amount: options.actualAmount,
+          startTime: startTime,
+          type: 'ph-pump',
+          dispensingType: options.dispensingType || 'manual'
+        };
+        phPumpDispensingState.active = true;
+
+        broadcastActuatorUpdate({
+          ...actuator.toObject(),
+          activeAmount: options.actualAmount,
+          dispensingActive: true
+        });
+      }
+
+      return logEntry;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  // End activity log for an actuator
+  async endActivityLog(actuatorId, actualDuration = null, actualAmount = null) {
+    try {
+      const actuator = await Actuator.findOne({ id: actuatorId });
+      if (!actuator) throw new Error('Actuator not found');
+
+      const now = new Date();
+      const currentRun = actuator.currentRun;
+      
+      if (!currentRun || !currentRun.startTime) {
+        return null;
+      }
+
+      // SIMPLIFIED: Use the provided actual duration or calculate basic elapsed time
+      let calculatedDuration = actualDuration;
+      if (actualDuration === null || actualDuration === undefined) {
+        calculatedDuration = Math.round((now - currentRun.startTime) / 1000);
+      }
+      
+      // Always use the provided actualAmount first, then currentRun.actualAmount
+      // Only calculate from flow rate if absolutely no amount is available
+      let calculatedAmount = actualAmount || currentRun.actualAmount;
+      
+      // SIMPLIFIED: Only calculate from flow rate if no amount exists at all
+      if (!calculatedAmount && ['fertilizer-pump', 'ph-pump'].includes(actuator.type) && actuator.flowRate) {
+        calculatedAmount = (actuator.flowRate * calculatedDuration) / 60;
+      }
+
+      let completionDescription = `${actuator.name} completed`;
+      const minutes = Math.floor(calculatedDuration / 60);
+      const seconds = calculatedDuration % 60;
+      const durationText = minutes > 0 ? `${minutes}m ${seconds}s` : `${seconds}s`;
+      
+      if (currentRun.dispensingType === 'manual' && calculatedAmount) {
+        completionDescription = `${actuator.name} manual dose completed: ${calculatedAmount}mL dispensed in ${durationText}`;
+      }
+
+      const updateResult = await Actuator.findOneAndUpdate(
+        { 
+          id: actuatorId,
+          'activityLog.startTime': currentRun.startTime
+        },
+        {
+          $set: {
+            'activityLog.$.endTime': now,
+            'activityLog.$.duration': calculatedDuration,
+            'activityLog.$.amountDispensed': calculatedAmount,
+            'activityLog.$.description': completionDescription
+          },
+          $unset: { currentRun: "" }
+        },
+        { new: true }
+      );
+
+      if (actuator.type === 'ph-pump' && phPumpDispensingState.activePumps[actuatorId]) {
+        delete phPumpDispensingState.activePumps[actuatorId];
+        
+        if (Object.keys(phPumpDispensingState.activePumps).length === 0) {
+          phPumpDispensingState.active = false;
+        }
+
+        broadcastActuatorUpdate({
+          ...actuator.toObject(),
+          activeAmount: null,
+          dispensingActive: false
+        });
+      }
+
+      const logEntry = {
+        startTime: currentRun.startTime,
+        endTime: now,
+        duration: calculatedDuration,
+        amountDispensed: calculatedAmount,
+        description: completionDescription,
+        mode: currentRun.mode || 'manual'
+      };
+
+      return logEntry;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  // Update actuator status
+
+async updateStatus(id, statusData) {
+  try {
+    if (!id) return { success: false, message: 'No actuator ID provided' };
+    
+    const { status, mode, duration, remainingTime, startTime, 
+            actualAmount, dispensingType, manualDispensingActive, 
+            partOfCombinedDispensing, description, triggeredBy, ...otherFields } = statusData;
+    
+    const query = { id };
+    const currentDate = new Date();
+    
+    let update = {
+      $set: {
+        lastUpdated: currentDate
+      }
+    };
+    
+    // Get current actuator to check previous status
+    const currentActuator = await Actuator.findOne(query);
+    if (!currentActuator) {
+      return { success: false, message: 'Actuator not found' };
+    }
+    
+    // CRITICAL FIX: Handle status changes with proper timer reset
+    if (status) {
+      update.$set.status = status;
+      
+      if (status === 'active') {
+        // FIXED: Always use fresh start time when activating
+        const newStartTime = startTime ? new Date(startTime) : currentDate;
+        update.$set.startTime = newStartTime;
+        update.$set.duration = duration || 0;
+        update.$set.remainingTime = remainingTime || duration || 0;
+      } else if (status === 'idle') {
+        // CRITICAL FIX: Calculate actual duration only from the current session
+        let actualDuration = 0;
+        
+        if (currentActuator.startTime && currentActuator.status === 'active') {
+          const startTimeMs = new Date(currentActuator.startTime).getTime();
+          const now = Date.now();
+          actualDuration = Math.floor((now - startTimeMs) / 1000);
+          
+          // SAFETY CHECK: Prevent unreasonable durations
+          if (actualDuration > 86400) { // More than 24 hours
+            actualDuration = 0;
+          }
+        }
+        
+        // Store the calculated actual duration for activity logging
+        update.$set.actualDuration = actualDuration;
+        
+        // Reset all timer fields
+        update.$set.startTime = null;
+        update.$set.duration = 0;
+        update.$set.remainingTime = 0;
+      } else if (status === 'paused') {
+        // FIXED: When pausing, preserve current remainingTime but don't change startTime
+        if (remainingTime !== undefined) {
+          update.$set.remainingTime = remainingTime;
+        }
+
+      }
+    }
+    
+    // Handle other fields
+    if (mode && ['manual', 'auto', 'rule'].includes(mode)) {
+      update.$set.mode = mode;
+    }
+    
+    if (duration !== undefined && status === 'active') {
+      update.$set.duration = duration;
+    }
+    
+    if (remainingTime !== undefined && ['active', 'paused'].includes(status || currentActuator.status)) {
+      update.$set.remainingTime = remainingTime;
+    }
+    
+    // Handle other fields
+    if (actualAmount !== undefined) update.$set.actualAmount = actualAmount;
+    if (dispensingType) update.$set.dispensingType = dispensingType;
+    if (manualDispensingActive !== undefined) update.$set.manualDispensingActive = manualDispensingActive;
+    if (partOfCombinedDispensing !== undefined) update.$set.partOfCombinedDispensing = partOfCombinedDispensing;
+    if (description) update.$set.description = description;
+    if (triggeredBy) update.$set.triggeredBy = triggeredBy;
+    
+    if (Object.keys(otherFields).length > 0) {
+      for (const key in otherFields) {
+        if (key !== 'type' && key !== 'actualDuration') { // Don't override our calculated actualDuration
+          update.$set[key] = otherFields[key];
+        }
+      }
+    }
+    
+    const result = await Actuator.findOneAndUpdate(query, update, { new: true });
+    
+    if (!result) return { success: false, message: 'Actuator not found' };
+    
+    // Handle activity logging
+    if (status === 'active' && (!result.currentRun || triggeredBy === 'user')) {
+      try {
+        const logOptions = {
+          description: `${result.name} ${triggeredBy === 'user' ? 'manual' : 'auto'} operation started`,
+          type: triggeredBy === 'user' ? 'manual' : 'auto',
+          triggeredBy: triggeredBy || 'user',
+          duration: duration || 0,
+          dispensingType: dispensingType || 'manual',
+          actualAmount: actualAmount
+        };
+
+        if (dispensingType === 'auto' && actualAmount) {
+          logOptions.description = `${result.name} auto-dose: ${actualAmount}mL`;
+        } else if (dispensingType === 'manual' && actualAmount) {
+          logOptions.description = `${result.name} manual dose: ${actualAmount}mL`;
+        } else if (partOfCombinedDispensing) {
+          logOptions.description = `${result.name} combined fertilizer dose: ${actualAmount || 'N/A'}mL`;
+          logOptions.type = 'auto';
+          logOptions.dispensingType = 'auto';
+        }
+
+        await this.startActivityLog(id, logOptions);
+      } catch (logError) {
+        console.error(`Error starting activity log for ${id}:`, logError);
+      }
+    }
+    
+    // FIXED: End activity log with the calculated actual duration
+    if (status === 'idle' && result.currentRun) {
+      try {
+        const actualDuration = result.actualDuration || 0;
+        await this.endActivityLog(id, actualDuration, actualAmount || statusData.actualAmount);
+      } catch (logError) {
+        console.error(`Error ending activity log for ${id}:`, logError);
+      }
+    }
+    
+    broadcastActuatorUpdate(result);
+    
+    return { success: true, data: result };
+  } catch (error) {
+    console.error(`Error updating actuator status for ${id}:`, error);
+    return { success: false, message: error.message || 'Failed to update actuator status' };
+  }
+}
+  // Get all actuators
+  getAllActuators = asyncHandler(async (req, res) => {
+    const actuators = await Actuator.find({});
+    res.status(200).json({ success: true, data: actuators });
+  });
+  
+  // Get a single actuator by ID
+  getActuator = asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    const actuator = await Actuator.findOne({ id });
+    
+    if (!actuator) {
+      return res.status(404).json({ success: false, message: 'Actuator not found' });
+    }
+    
+    res.status(200).json({ success: true, data: actuator });
+  });
+  
+  // Create a new actuator
+  createActuator = asyncHandler(async (req, res) => {
+    const newActuator = await Actuator.create(req.body);
+    res.status(201).json({ success: true, data: newActuator });
+  });
+  
+  // Update an actuator
+  updateActuator = asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    const actuator = await Actuator.findOneAndUpdate({ id }, req.body, { new: true });
+    
+    if (!actuator) {
+      return res.status(404).json({ success: false, message: 'Actuator not found' });
+    }
+    
+    res.status(200).json({ success: true, data: actuator });
+  });
+  
+  // Delete an actuator
+  deleteActuator = asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    const actuator = await Actuator.findOneAndDelete({ id });
+    
+    if (!actuator) {
+      return res.status(404).json({ success: false, message: 'Actuator not found' });
+    }
+    
+    res.status(200).json({ success: true, data: {} });
+  });
+  
+  // Toggle actuator status (ON/OFF)
+  toggleActuator = asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    const actuator = await Actuator.findOne({ id });
+    
+    if (!actuator) {
+      return res.status(404).json({ success: false, message: 'Actuator not found' });
+    }
+    
+    if (actuator.status === 'active') {
+      actuator.status = 'idle';
+      actuator.mode = 'manual';
+    } else {
+      actuator.status = 'active';
+      actuator.mode = 'manual';
+    }
+    
+    actuator.lastUpdated = new Date();
+    await actuator.save();
+    
+    broadcastActuatorUpdate(actuator);
+    
+    res.status(200).json({ success: true, data: actuator });
+  });
+
+  // Update chiller settings from modal
+  updateChillerSettingsFromModal = asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    const { chillerSettings } = req.body;
+    
+    try {
+      if (!id || !chillerSettings) {
+        return res.status(400).json({
+          success: false,
+          message: 'Missing required parameters'
+        });
+      }
+
+      const actuator = await Actuator.findOne({ id }, { type: 1, chillerSettings: 1 }).lean();
+      
+      if (!actuator) {
+        return res.status(404).json({
+          success: false,
+          message: 'Actuator not found'
+        });
+      }
+      
+      if (actuator.type !== 'chiller') {
+        return res.status(400).json({
+          success: false,
+          message: 'This endpoint is only for chiller actuators'
+        });
+      }
+
       const updateData = {};
       
-      // Handle rule override flags and previous mode
+      if (chillerSettings.surgeProtectionEnabled !== undefined) {
+        updateData['chillerSettings.surgeProtectionEnabled'] = Boolean(chillerSettings.surgeProtectionEnabled);
+      }
+      
+      if (chillerSettings.surgeProtectionDelay !== undefined) {
+        const delay = Math.max(60, Math.min(1800, parseInt(chillerSettings.surgeProtectionDelay)));
+        updateData['chillerSettings.surgeProtectionDelay'] = delay;
+      }
+      
+      if (actuator.chillerSettings?.lastStoppedTime) {
+        updateData['chillerSettings.lastStoppedTime'] = actuator.chillerSettings.lastStoppedTime;
+      }
+
+      const updatedActuator = await Actuator.findOneAndUpdate(
+        { id },
+        { $set: updateData },
+        { new: true, runValidators: false, lean: false }
+      );
+
+      if (!updatedActuator) {
+        return res.status(404).json({
+          success: false,
+          message: 'Failed to update actuator'
+        });
+      }
+
+      setImmediate(() => {
+        broadcastActuatorUpdate(updatedActuator);
+      });
+      
+      res.json({ 
+        success: true, 
+        message: 'Chiller settings updated successfully',
+        data: { actuator: updatedActuator }
+      });
+      
+    } catch (error) {
+      res.status(500).json({
+        success: false,
+        message: error.message || 'Failed to update chiller settings'
+      });
+    }
+  });
+
+  // Update actuator settings
+  async updateSettings(id, settings) {
+    try {
+      const existingActuator = await Actuator.findOne({ id });
+      if (!existingActuator) {
+        throw new Error(`Actuator not found with id: ${id}`);
+      }
+
+      const updateData = {};
+      
       if (settings.overrideMode !== undefined) {
         updateData.overrideMode = settings.overrideMode;
       }
@@ -120,32 +1002,21 @@ class ActuatorController {
         updateData.triggeredByRule = settings.triggeredByRule;
       }
       
-      // If we're switching to rule mode, store the current mode
       if (settings.mode === 'rule' && existingActuator.mode !== 'rule') {
         updateData.previousMode = existingActuator.mode;
       }
       
-      // If we're removing rule mode, restore previous mode
-      if (existingActuator.mode === 'rule' && settings.mode && settings.mode !== 'rule') {
-        console.log(`Exiting rule mode. Restoring from ${settings.mode || existingActuator.previousMode || 'manual'}`);
-      }
-      
-      // Add this right before creating the updateData object to handle schedule resets
       if (settings.resetSchedule) {
-        console.log('Resetting schedule timing information');
-        updateData.nextScheduledRun = null;
+        updateData.scheduleTimestamps = null;
         updateData.lastRun = null;
       }
 
-      // Only include defined fields to avoid overwriting with undefined values
       if (settings.mode !== undefined) updateData.mode = settings.mode;
       if (settings.status !== undefined) updateData.status = settings.status;
       if (settings.enabled !== undefined) {
         updateData.enabled = settings.enabled;
-        console.log(`Setting enabled to: ${settings.enabled}`);
       }
       
-      // Check for interval changes
       const intervalChanged = settings.intervalUpdated || 
         (settings.schedule && existingActuator.schedule && (
           settings.schedule.interval.hours !== existingActuator.schedule.interval.hours ||
@@ -153,68 +1024,56 @@ class ActuatorController {
           settings.schedule.interval.seconds !== existingActuator.schedule.interval.seconds
         ));
       
-      if (intervalChanged) {
-        console.log('INTERVAL CHANGE DETECTED ⏰ - Will recalculate next run time');
-        updateData.intervalUpdated = true;
-        
-        // If in auto mode and schedule is enabled, immediately recalculate next run time
-        if (settings.mode === 'auto' && settings.schedule?.enabled) {
-          const now = Date.now();
-          const newInterval = settings.schedule.interval;
-          
-          // Calculate new interval in milliseconds
-          const intervalMs = (
-            (newInterval.hours * 3600) + 
-            (newInterval.minutes * 60) + 
-            newInterval.seconds
-          ) * 1000;
-          
-          if (intervalMs > 0) {
-            // Start fresh countdown from now
-            updateData.nextScheduledRun = now + intervalMs;
-            console.log(`Next run recalculated for immediate interval change: ${new Date(updateData.nextScheduledRun).toISOString()}`);
-          }
-        }
-      }
-      
-      // Add this right before creating the updateData object to handle schedule resets
-      if (settings.resetSchedule) {
-        console.log('Resetting schedule timing information');
-        updateData.nextScheduledRun = null;
-        updateData.lastRun = null;
-        // If the schedule's interval was updated, we need to force timer recalculation
-        if (settings.schedule) {
-          console.log('Schedule intervals updated, forcing recalculation');
-        }
-      }
-
-      // Only include defined fields to avoid overwriting with undefined values
-      if (settings.mode !== undefined) updateData.mode = settings.mode;
-      if (settings.status !== undefined) updateData.status = settings.status;
-      if (settings.enabled !== undefined) {
-        updateData.enabled = settings.enabled;
-        console.log(`Setting enabled to: ${settings.enabled}`);
-      }
-      
-      // Process special fields based on actuator type
       if (existingActuator.type === 'fertilizer-pump') {
-        console.log('Processing fertilizer pump specific fields');
-        
-        // Explicitly check for string value before setting
         if (settings.nutrientType !== undefined && settings.nutrientType !== null) {
-          const nutrientType = String(settings.nutrientType).trim();
-          updateData.nutrientType = nutrientType || '';
-          console.log(`Setting nutrient type to: "${updateData.nutrientType}"`);
+          updateData.nutrientType = settings.nutrientType;
         }
       }
       
-      // Add flowRate if it's present in the settings
       if (settings.flowRate !== undefined) {
         updateData.flowRate = Number(settings.flowRate);
-        console.log(`Setting flow rate to: ${updateData.flowRate}`);
       }
       
-      // Add schedule if present
+      // Handle pH pump operations (test, manual dose) with activity logging
+      if (existingActuator.type === 'ph-pump' && settings.status !== undefined) {
+        updateData.status = settings.status;
+        
+        // If starting the pump (test or dose), start activity logging
+        if (settings.status === 'active') {
+          updateData.startTime = new Date();
+          if (settings.duration) updateData.duration = settings.duration;
+          if (settings.actualAmount) updateData.actualAmount = settings.actualAmount;
+          if (settings.dispensingType) updateData.dispensingType = settings.dispensingType;
+          if (settings.testMode !== undefined) updateData.testMode = settings.testMode;
+          
+          // Start activity log for pH pump operations
+          await this.startActivityLog(id, {
+            description: settings.testMode ? 
+              `${existingActuator.name} test mode started` :
+              `${existingActuator.name} manual dose: ${settings.actualAmount || 'N/A'}mL`,
+            type: 'manual',
+            triggeredBy: 'user',
+            duration: settings.duration || 0,
+            actualAmount: settings.actualAmount,
+            dispensingType: settings.dispensingType || 'manual'
+          });
+        } 
+        // If stopping the pump, end activity logging  
+        else if (settings.status === 'idle' && existingActuator.status === 'active') {
+          updateData.startTime = null;
+          updateData.duration = 0;
+          updateData.remainingTime = 0;
+          updateData.actualAmount = null;
+          updateData.testMode = false;
+          
+          // End activity log for pH pump operations
+          await this.endActivityLog(id, 
+            settings.actualDuration || 0, 
+            settings.actualAmount || null
+          );
+        }
+      }
+      
       if (settings.schedule) {
         updateData.schedule = {
           enabled: settings.schedule.enabled,
@@ -231,2807 +1090,765 @@ class ActuatorController {
           }
         };
       }
-
-      console.log('Final update data:', JSON.stringify(updateData, null, 2));
       
-      try {
-        // Use a more specific query to ensure we're updating the right document
-        const query = { id: id };
-        console.log('MongoDB query:', JSON.stringify(query, null, 2));
-        
-        // Set { strict: false } to allow updates to fields not in schema
-        const actuator = await Actuator.findOneAndUpdate(
-          query,
-          { $set: updateData },
-          { new: true, runValidators: true, strict: false }
+      if (intervalChanged && settings.mode === 'auto' && settings.schedule?.enabled) {
+        const timestamps = this.calculateScheduleTimestamps(
+          existingActuator.lastRun,
+          updateData.schedule.interval,
+          updateData.schedule.duration
         );
-
-        if (!actuator) {
-          console.error(`❌ Update failed: Actuator with id ${id} not found after update`);
-          throw new Error('Actuator not found after update');
+        
+        if (timestamps) {
+          updateData.scheduleTimestamps = timestamps;
+          updateData.nextScheduledRun = new Date(timestamps.nextStartTime);
         }
-        
-        console.log('✅ Actuator updated successfully with new data:');
-        console.log(JSON.stringify({
-          id: actuator.id,
-          type: actuator.type,
-          name: actuator.name,
-          nutrientType: actuator.nutrientType,
-          flowRate: actuator.flowRate,
-          status: actuator.status
-        }, null, 2));
-        console.log('==========================================\n');
-        
-        broadcastActuatorUpdate(actuator);
-        return actuator;
-      } catch (dbError) {
-        console.error('❌ MongoDB update error:', dbError);
-        console.log('==========================================\n');
-        throw dbError;
       }
-    } catch (error) {
-      console.error('Error updating settings:', error);
-      throw error;
-    }
-  }
-
-  // Update actuator status.
-  // For sensor pumps (manual only) we simply update the status without scheduling logic.
-  async updateStatus(id, statusData) {
-    try {
-      console.log(`[ActuatorController] Updating status for ${id}:`, statusData);
       
-      const currentActuator = await Actuator.findOne({ id });
-      if (!currentActuator) {
-        throw new Error('Actuator not found');
-      }
-  
-      // SAFETY CHECK: Prevent irrigation pump from activating during fertilizer dispensing
-      if (currentActuator.type === 'pump' && 
-          currentActuator.name === 'Irrigation Pump' && 
-          statusData.status === 'active' && 
-          this.isFertilizerDispensingActive()) {
-        
-        console.log(`[ActuatorController] BLOCKED: Irrigation pump activation prevented during fertilizer dispensing`);
-        
-        // Notify via websocket that the attempt was blocked
-        broadcastActuatorUpdate({
-          ...currentActuator.toObject(),
-          status: 'idle',
-          mode: 'rule',
-          preventedActivation: true,
-          disabledByFertilizer: true,
-          overrideMessage: 'Blocked during fertilizer cycle'
-        });
-        
-        // Return the current actuator without changes
-        return currentActuator;
-      }
-  
-      const now = Date.now();
-      const updateData = {
-        status: statusData.status,
-        updatedAt: now
-      };
-
-      // Save mode if provided. For sensor pumps, mode should be 'manual'.
-      if (statusData.mode !== undefined) {
-        updateData.mode = statusData.mode;
-      }
-  
-      // Save nextScheduledRun if provided (used only for scheduled actuators).
-      if (statusData.nextScheduledRun !== undefined) {
-        updateData.nextScheduledRun = statusData.nextScheduledRun;
-      }
-  
-      // If the actuator is not a sensor pump, apply duration and remainingTime updates.
-      if (currentActuator.type !== 'sensor-pump') {
-        if (statusData.status === 'active') {
-          updateData.startTime = statusData.startTime || now;
-          updateData.lastRun = now;
-          
-          // If resuming from paused state, use the provided remainingTime
-          if (currentActuator.status === 'paused' && statusData.remainingTime) {
-            updateData.remainingTime = statusData.remainingTime;
-            updateData.duration = statusData.remainingTime; // Duration and remainingTime should match
-          } else {
-            // For new activations, use the provided duration or default to 0
-            updateData.duration = statusData.duration || 0;
-            updateData.remainingTime = statusData.duration || 0;
-          }
-        } else if (statusData.status === 'paused') {
-          // Preserve remainingTime when pausing
-          updateData.remainingTime = statusData.remainingTime || currentActuator.remainingTime || 0;
-        } else if (statusData.status === 'idle') {
-          updateData.startTime = null;
-          updateData.duration = 0;
-          updateData.remainingTime = 0;
-          updateData.lastRun = now;
-        }
-      } else {
-        // For sensor pumps, simply update the status and lastRun.
-        if (statusData.status === 'active') {
-          updateData.lastRun = now;
-        } else if (statusData.status === 'idle') {
-          updateData.lastRun = now;
-        }
-      }
-  
-      const updatedActuator = await Actuator.findOneAndUpdate(
-        { id },
+      const actuator = await Actuator.findOneAndUpdate(
+        { id: id },
         { $set: updateData },
-        { new: true }
+        { new: true, runValidators: true, strict: false }
       );
-  
-      console.log(`[ActuatorController] Status updated:`, {
-        id: updatedActuator.id,
-        name: updatedActuator.name,
-        status: updatedActuator.status,
-        remainingTime: updatedActuator.remainingTime,
-        mode: updatedActuator.mode
-      });
-  
-      broadcastActuatorUpdate(updatedActuator);
-      return updatedActuator;
+
+      if (!actuator) {
+        throw new Error('Failed to update actuator');
+      }
+      
+      broadcastActuatorUpdate(actuator);
+      return actuator;
     } catch (error) {
-      console.error('[ActuatorController] Error:', error);
       throw error;
     }
   }
 
-  // Get live remaining time for a specific actuator.
-  // For sensor pumps, we return the stored remainingTime (which is typically 0).
-  async getRemainingTime(id) {
+  // Calculate schedule timestamps for auto-mode actuators
+  calculateScheduleTimestamps(lastRun, interval, duration) {
+    const now = Date.now();
+    const intervalMs = (interval.hours * 3600 + interval.minutes * 60 + interval.seconds) * 1000;
+    const durationMs = (duration.hours * 3600 + duration.minutes * 60 + duration.seconds) * 1000;
+
+    if (!intervalMs || intervalMs <= 0 || !durationMs || durationMs <= 0) {
+      return null;
+    }
+
+    let nextStartTime;
+    let nextEndTime;
+
+    if (lastRun) {
+      const lastRunMs = typeof lastRun === 'number' ? lastRun : Date.parse(lastRun);
+      nextStartTime = lastRunMs + intervalMs;
+      
+      while (nextStartTime <= now) {
+        nextStartTime += intervalMs;
+      }
+    } else {
+      nextStartTime = now + intervalMs;
+    }
+
+    nextEndTime = nextStartTime + durationMs;
+
+    return {
+      nextStartTime,
+      nextEndTime,
+      intervalMs,
+      durationMs
+    };
+  }
+
+  // Check if pH pumps are dispensing
+  isPhPumpDispensing() {
+    return phPumpDispensingState.active;
+  }
+
+  // Get active pH pump amount
+  getActivePhPumpAmount(pumpId) {
+    if (phPumpDispensingState.activePumps[pumpId]) {
+      return phPumpDispensingState.activePumps[pumpId].amount;
+    }
+    return null;
+  }
+
+  // Get actuator status
+  async getActuatorsStatus() {
+    try {
+      const actuators = await Actuator.find({}).lean();
+      return actuators.map(actuator => {
+        const baseResponse = { ...actuator };
+
+        if (actuator.type === 'chiller') {
+          baseResponse.surgeProtection = this.getChillerSurgeStatus(actuator);
+        }
+
+        return baseResponse;
+      });
+    } catch (error) {
+      throw error;
+    }
+  }
+
+  // Get activity logs
+  async getActivityLogs(filters = {}) {
+    try {
+      const query = {};
+      
+      if (filters.startDate || filters.endDate) {
+        query['activityLog.startTime'] = {};
+        if (filters.startDate) {
+          query['activityLog.startTime'].$gte = new Date(filters.startDate);
+        }
+        if (filters.endDate) {
+          query['activityLog.startTime'].$lte = new Date(filters.endDate);
+        }
+      }
+
+      if (filters.type) {
+        query.type = filters.type;
+      }
+
+      if (filters.actuatorId) {
+        query.id = filters.actuatorId;
+      }
+
+      const actuators = await Actuator.find(query, {
+        id: 1,
+        name: 1,
+        type: 1,
+        activityLog: 1
+      }).lean();
+
+      const activities = [];
+      
+      actuators.forEach(actuator => {
+        if (actuator.activityLog && actuator.activityLog.length > 0) {
+          actuator.activityLog.forEach(activity => {
+            activities.push({
+              ...activity,
+              actuatorId: actuator.id,
+              actuatorName: actuator.name,
+              actuatorType: actuator.type
+            });
+          });
+        }
+      });
+
+      activities.sort((a, b) => new Date(b.startTime) - new Date(a.startTime));
+
+      return activities;
+    } catch (error) {
+      throw error;
+    }
+  }
+
+  // API endpoint for activity logs
+  getActivityLogsApi = asyncHandler(async (req, res) => {
+    try {
+      const { startDate, endDate, type, actuatorId } = req.query;
+      
+      const filters = {};
+      if (startDate) filters.startDate = startDate;
+      if (endDate) filters.endDate = endDate;
+      if (type) filters.type = type;
+      if (actuatorId) filters.actuatorId = actuatorId;
+
+      const activities = await this.getActivityLogs(filters);
+      
+      res.status(200).json({
+        success: true,
+        data: activities,
+        count: activities.length
+      });
+    } catch (error) {
+      res.status(500).json({
+        success: false,
+        message: error.message || 'Failed to get activity logs'
+      });
+    }
+  });
+
+  // Get actuators status API endpoint
+  getActuatorsStatusApi = asyncHandler(async (req, res) => {
+    const status = await this.getActuatorsStatus();
+    res.status(200).json({ success: true, data: status });
+  });
+  
+  // Update specific actuator status API endpoint
+  updateActuatorStatus = asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    const result = await this.updateStatus(id, req.body);
+    res.json({ success: true, data: result });
+  });
+  
+  // Update actuator settings API endpoint
+  updateActuatorSettings = asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    const result = await this.updateSettings(id, req.body);
+    res.json({ success: true, data: result });
+  });
+  
+  // Update multiple actuator statuses API endpoint
+  bulkStatusUpdate = asyncHandler(async (req, res) => {
+    const { actuators } = req.body;
+    if (!Array.isArray(actuators)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid request format'
+      });
+    }
+
+    const updatePromises = actuators.map(update => 
+      this.updateStatus(update.id, { status: update.status })
+    );
+
+    await Promise.all(updatePromises);
+    res.status(200).json({ success: true });
+  });
+  
+  // Test actuator status API endpoint
+  testActuatorStatus = asyncHandler(async (req, res) => {
+    try {
+      const { id } = req.params;
+      const { status = 'active', duration = 5 } = req.body;
+
+      const result = await this.updateStatus(id, {
+        status: status,
+        startTime: Date.now(),
+        duration: duration,
+        remainingTime: duration
+      });
+
+      res.json({ success: true, data: result });
+    } catch (error) {
+      res.status(500).json({ success: false, error: error.message });
+    }
+  });
+  
+  // Get remaining time for actuator API endpoint
+  getActuatorRemainingTime = asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    
     try {
       const actuator = await Actuator.findOne({ id }).lean();
       if (!actuator) throw new Error('Actuator not found');
+      
       let remainingTime = 0;
-      if (actuator.type !== 'sensor-pump' && actuator.status === 'active' && actuator.startTime && actuator.duration) {
+      if (actuator.status === 'active' && actuator.startTime && actuator.duration) {
         const now = Date.now();
         const elapsed = (now - new Date(actuator.startTime).getTime()) / 1000;
         remainingTime = Math.max(0, actuator.duration - elapsed);
-      } else if (actuator.type === 'sensor-pump') {
-        remainingTime = actuator.remainingTime || 0;
       }
-      return { id: actuator.id, remainingTime };
+      
+      res.json({ success: true, data: { id: actuator.id, remainingTime } });
     } catch (error) {
-      console.error('Error getting remaining time:', error);
-      throw error;
+      res.status(500).json({ success: false, error: error.message });
     }
-  }
-
-  // Get a specific actuator status.
-  async getActuatorStatus(id) {
-    try {
-      const actuator = await Actuator.findOne({ id }).lean();
-      if (!actuator) throw new Error('Actuator not found');
-      return actuator;
-    } catch (error) {
-      console.error('Error getting actuator status:', error);
-      throw error;
-    }
-  }
+  });
   
-  // Add utility method to check if fertilizer dispensing is active
-  isFertilizerDispensingActive() {
-    return fertilizerDispensingProcess.active || autoDosingState.active;
-  }
+  // Reset all actuators API endpoint
+  resetActuators = asyncHandler(async (req, res) => {
+    try {
+      await Actuator.deleteMany({});
+      await initializeActuators();
+      res.json({ success: true, message: 'Actuators reset successfully' });
+    } catch (error) {
+      res.status(500).json({ success: false, error: error.message });
+    }
+  });
   
-  // Update helper method to find and turn off irrigation pump with rule mode
-  async findAndDisableIrrigationPump() {
-    try {
-      console.log('Looking for irrigation pump to disable before fertilizer dispensing');
-      
-      // Find the irrigation pump - typically named "Irrigation Pump" and type "pump"
-      const irrigationPump = await Actuator.findOne({
-        name: "Irrigation Pump",
-        type: "pump"
-      });
-      
-      if (!irrigationPump) {
-        console.log('Irrigation pump not found, continuing without disabling');
-        return null;
-      }
-      
-      // Check if it's already idle
-      if (irrigationPump.status !== 'active') {
-        console.log('Irrigation pump already inactive, no need to disable');
-        
-        // Store the current mode even if we're not changing status
-        const previousMode = irrigationPump.mode;
-        
-        // Update the database to store previous mode
-        await Actuator.findOneAndUpdate(
-          { id: irrigationPump.id },
-          { $set: { previousMode: previousMode } },
-          { new: true }
-        );
-        
-        return irrigationPump;
-      }
-      
-      // Store the pump's current mode before changing it
-      const previousMode = irrigationPump.mode;
-      
-      console.log(`Turning off irrigation pump (${irrigationPump.id}) and saving previous mode: ${previousMode}`);
-      
-      // Turn off the irrigation pump and set to rule mode
-      // First update the database with both status change and previousMode
-      const updatedPump = await Actuator.findOneAndUpdate(
-        { id: irrigationPump.id },
-        { 
-          $set: { 
-            status: 'idle',
-            mode: 'rule',
-            previousMode: previousMode
-          } 
-        },
-        { new: true }
-      );
-      
-      if (!updatedPump) {
-        console.error('Failed to update irrigation pump in database');
-        return null;
-      }
-      
-      // Broadcast a specific message for UI awareness
-      broadcastActuatorUpdate({
-        ...updatedPump.toObject(),
-        status: 'idle',
-        mode: 'rule',
-        previousMode: previousMode,
-        disabledByFertilizer: true,
-        overrideMessage: 'Disabled during fertilizer dispensing'
-      });
-      
-      return updatedPump;
-    } catch (error) {
-      console.error('Error disabling irrigation pump:', error);
-      return null; // Continue with fertilizer process even if this fails
-    }
-  }
+  // API endpoint for checking chiller surge protection
+  checkChillerSurgeProtectionApi = asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    const result = await this.checkChillerSurgeProtection(id);
+    res.json({ success: true, data: result });
+  });
 
-  // Add method to restore irrigation pump after fertilizer dispensing
-  async restoreIrrigationPumpMode() {
-    try {
-      console.log('Restoring irrigation pump mode after fertilizer dispensing');
-      
-      // Find the irrigation pump
-      const irrigationPump = await Actuator.findOne({
-        name: "Irrigation Pump",
-        type: "pump"
-      });
-      
-      if (!irrigationPump) {
-        console.log('Irrigation pump not found');
-        return null;
-      }
-      
-      // Determine mode to restore with better fallback logic
-      let modeToRestore = 'manual'; // Default fallback
-      
-      if (irrigationPump.previousMode) {
-        // Use saved previous mode if available
-        modeToRestore = irrigationPump.previousMode;
-        console.log(`Found saved previous mode: ${modeToRestore}`);
-      } else if (irrigationPump.mode === 'rule') {
-        // If currently in rule mode but no previousMode, use manual as fallback
-        console.log('No previous mode found, but pump is in rule mode. Restoring to manual mode');
-      } else {
-        // If not in rule mode and no previousMode, keep current mode
-        modeToRestore = irrigationPump.mode;
-        console.log(`No previous mode found, keeping current mode: ${modeToRestore}`);
-      }
-      
-      console.log(`Restoring irrigation pump to ${modeToRestore} mode`);
-      
-      // Update the pump's mode and clear the previousMode field
-      const restoredPump = await Actuator.findOneAndUpdate(
-        { id: irrigationPump.id },
-        { 
-          $set: { mode: modeToRestore },
-          $unset: { previousMode: "" } // Clear the previousMode field
-        },
-        { new: true }
-      );
-      
-      if (!restoredPump) {
-        console.error('Failed to restore irrigation pump mode in database');
-        return null;
-      }
-      
-      // Broadcast update
-      broadcastActuatorUpdate({
-        ...restoredPump.toObject(),
-        mode: modeToRestore,
-        disabledByFertilizer: false,
-        overrideMessage: null
-      });
-      
-      return restoredPump;
-    } catch (error) {
-      console.error('Error restoring irrigation pump mode:', error);
-      return null;
-    }
-  }
+  // API endpoint for updating chiller settings
+  updateChillerSettingsApi = asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    const result = await this.updateChillerSettings(id, req.body);
+    res.json({ success: true, data: result });
+  });
 
-  // Add helper method to find and activate the sensor pump
-  async findAndActivateSensorPump() {
-    try {
-      console.log('Looking for sensor pump to activate before fertilizer dispensing');
-      
-      // Find the sensor pump by type
-      const sensorPump = await Actuator.findOne({
-        type: "sensor-pump"
-      });
-      
-      if (!sensorPump) {
-        console.log('Sensor pump not found, continuing without activating');
-        return null;
-      }
-      
-      // Store the current mode for later restoration, regardless of current status
-      const previousMode = sensorPump.mode;
-      console.log(`Storing current sensor pump mode: ${previousMode}`);
-      
-      // Always force activate the pump regardless of its current state for consistency
-      console.log(`Activating sensor pump (${sensorPump.id}) in rule mode`);
-      
-      // Force the update with both status and mode changes
-      const updatedPump = await Actuator.findOneAndUpdate(
-        { id: sensorPump.id },
-        { 
-          $set: { 
-            status: 'active',  // Force to active status
-            mode: 'rule',      // Set to rule mode
-            previousMode: previousMode,
-            duration: 0,       // No automatic duration
-            remainingTime: 0,
-            disabledControls: true  // Disable UI controls
-          } 
-        },
-        { new: true }
-      );
-      
-      if (!updatedPump) {
-        console.error('Failed to update sensor pump in database - attempting direct activation');
-        // Fallback: Try direct method if update fails
-        try {
-          // Direct activation without DB update as fallback
-          const directActivation = await this.updateStatus(sensorPump.id, {
-            status: 'active',
-            mode: 'rule'
-          });
-          console.log('Direct activation result:', directActivation ? 'Success' : 'Failed');
-        } catch (directError) {
-          console.error('Direct activation also failed:', directError);
-        }
-        return sensorPump; // Return original pump reference
-      }
-      
-      // Broadcast update with clear messaging
-      broadcastActuatorUpdate({
-        ...updatedPump.toObject(),
-        status: 'active',
-        mode: 'rule',
-        previousMode: previousMode,
-        activatedByFertilizer: true,
-        overrideMessage: 'Required for fertilizer mixing',
-        disabledControls: true
-      });
-      
-      console.log('Sensor pump successfully activated in rule mode');
-      return updatedPump;
-    } catch (error) {
-      console.error('Error activating sensor pump:', error);
-      // Even if we error, try one last attempt to turn on the pump
-      try {
-        console.log('Attempting emergency activation of sensor pump');
-        const emergencyPump = await Actuator.findOne({ type: "sensor-pump" });
-        if (emergencyPump) {
-          await this.updateStatus(emergencyPump.id, { 
-            status: 'active',
-            mode: 'rule'
-          });
-        }
-      } catch (emergencyError) {
-        console.error('Emergency activation failed:', emergencyError);
-      }
-      return null;
-    }
-  }
+  // API endpoint for disabling chiller surge protection
+  disableChillerSurgeProtectionApi = asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    const result = await this.disableChillerSurgeProtection(id);
+    res.json({ success: true, data: result });
+  });
 
-  // Add method to deactivate sensor pump after fertilizer dispensing
-  async deactivateSensorPump() {
-    try {
-      console.log('Deactivating sensor pump after fertilizer dispensing');
-      
-      // Find the sensor pump
-      const sensorPump = await Actuator.findOne({
-        type: "sensor-pump"
-      });
-      
-      if (!sensorPump) {
-        console.log('Sensor pump not found');
-        return null;
-      }
-      
-      // Determine mode to restore
-      let modeToRestore = 'manual'; // Default fallback
-      
-      if (sensorPump.previousMode) {
-        // Use saved previous mode if available
-        modeToRestore = sensorPump.previousMode;
-        console.log(`Found saved previous mode: ${modeToRestore}`);
-      } else if (sensorPump.mode === 'rule') {
-        console.log('No previous mode found, but pump is in rule mode. Restoring to manual mode');
-      } else {
-        modeToRestore = sensorPump.mode;
-        console.log(`No previous mode found, keeping current mode: ${modeToRestore}`);
-      }
-      
-      console.log(`Turning off sensor pump and restoring to ${modeToRestore} mode`);
-      
-      // Update to turn off the pump and restore previous mode
-      const restoredPump = await Actuator.findOneAndUpdate(
-        { id: sensorPump.id },
-        { 
-          $set: { 
-            status: 'idle',
-            mode: modeToRestore,
-            disabledControls: false
-          },
-          $unset: { 
-            previousMode: "",
-            activatedByFertilizer: "",
-            overrideMessage: "" 
-          }
-        },
-        { new: true }
-      );
-      
-      if (!restoredPump) {
-        console.error('Failed to deactivate sensor pump in database - attempting direct deactivation');
-        // Fallback: Try direct method
-        try {
-          await this.updateStatus(sensorPump.id, {
-            status: 'idle',
-            mode: modeToRestore
-          });
-        } catch (directError) {
-          console.error('Direct deactivation also failed:', directError);
-        }
-        return sensorPump;
-      }
-      
-      // Broadcast update with clear messaging about restoration
-      broadcastActuatorUpdate({
-        ...restoredPump.toObject(),
-        status: 'idle',
-        mode: modeToRestore,
-        activatedByFertilizer: false,
-        overrideMessage: null
-      });
-      
-      console.log('Sensor pump successfully deactivated and restored to previous mode');
-      return restoredPump;
-    } catch (error) {
-      console.error('Error deactivating sensor pump:', error);
-      // Still try to turn it off even if there was an error
-      try {
-        const emergencyPump = await Actuator.findOne({ type: "sensor-pump" });
-        if (emergencyPump) {
-          await this.updateStatus(emergencyPump.id, { 
-            status: 'idle',
-            mode: 'manual'
-          });
-        }
-      } catch (emergencyError) {
-        console.error('Emergency deactivation failed:', emergencyError);
-      }
-      return null;
-    }
-  }
+  // API endpoint for enabling chiller surge protection
+  enableChillerSurgeProtectionApi = asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    const { delay } = req.body;
+    const result = await this.enableChillerSurgeProtection(id, delay);
+    res.json({ success: true, data: result });
+  });
 
-  // Handle combined fertilizer dispensing (manual mode)
-  async handleCombinedFertilizer(data) {
+  // API endpoint for bypassing chiller surge protection
+  bypassChillerSurgeProtectionApi = asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    const { reason } = req.body;
+    const result = await this.bypassChillerSurgeProtection(id, reason || 'Manual bypass');
+    res.json({ success: true, data: result });
+  });
+
+  // API endpoint for combined fertilizer dispensing
+  handleCombinedFertilizerApi = asyncHandler(async (req, res) => {
     try {
-      console.log('Processing combined fertilizer request:', data);
-      const { fertilizers, dispensingDelay } = data;
-      
-      if (!fertilizers || !Array.isArray(fertilizers) || fertilizers.length === 0) {
-        throw new Error('No fertilizers provided for dispensing');
-      }
-      
-      // Disable irrigation pump before starting fertilizer dispensing
-      await this.findAndDisableIrrigationPump();
-      
-      // Activate sensor pump with enhanced error handling
-      const sensorPumpResult = await this.findAndActivateSensorPump();
-      if (!sensorPumpResult) {
-        console.warn('Warning: Could not activate sensor pump - continuing anyway');
-      } else {
-        console.log('Sensor pump activated successfully in rule mode');
-      }
-      
-      // Set global state for fertilizer dispensing
-      fertilizerDispensingProcess = {
-        active: true,
-        stopRequested: false,
-        startTime: Date.now(),
-        totalSteps: fertilizers.length,
-        currentStep: 0,
-        sensorPumpActive: !!sensorPumpResult // Track if we have an active sensor pump
-      };
-      
-      // NEW: Calculate waiting fertilizers list (all fertilizers at first)
-      const waitingFertilizerIds = fertilizers.map(f => f.id);
-      
-      // Broadcast initial dispensing state with waiting fertilizers
-      broadcastFertilizerProgress({
-        isDispensing: true,
-        currentStep: 0,
-        totalSteps: fertilizers.length,
-        dispensingDelay,
-        remainingTime: dispensingDelay,
-        waitingFertilizerIds // Add list of waiting fertilizer IDs
+      const result = await manualDosingService.handleCombinedFertilizer(req.body);
+      res.status(200).json({ success: true, data: result });
+    } catch (error) {
+      res.status(500).json({ 
+        success: false, 
+        message: error.message || 'Failed to process combined fertilizer request' 
       });
+    }
+  });
+  
+  // API endpoint for stopping fertilizer dispensing
+  stopFertilizerDispensingApi = asyncHandler(async (req, res) => {
+    try {
+      const result = await manualDosingService.stopFertilizerDispensing();
+      res.status(200).json({ success: true, data: result });
+    } catch (error) {
+      res.status(500).json({
+        success: false,
+        message: error.message || 'Failed to stop fertilizer dispensing'
+      });
+    }
+  });
+
+  // API endpoint to check fertilizer dispensing status
+  getFertilizerDispensingStatus = asyncHandler(async (req, res) => {
+    try {
+      const isActive = manualDosingService.isFertilizerDispensingActive();
+      const autoDosingActive = autoDosingManager.getState().active;
       
-      // Process fertilizers sequentially
-      const results = [];
-      for (let i = 0; i < fertilizers.length; i++) {
-        // Check if stop was requested
-        if (fertilizerDispensingProcess.stopRequested) {
-          console.log('Fertilizer dispensing process was stopped by request');
-          
-          // Broadcast stopped status (no more waiting fertilizers)
-          broadcastFertilizerProgress({
-            isDispensing: false,
-            stopped: true,
-            currentStep: i,
-            totalSteps: fertilizers.length,
-            waitingFertilizerIds: [] // Clear waiting list when stopped
-          });
-          
-          break;
+      // Get currently active fertilizer pumps for detailed status
+      const activeFertilizers = await Actuator.find({
+        type: 'fertilizer-pump',
+        $or: [
+          { manualDispensingActive: true },
+          { partOfCombinedDispensing: true },
+          { status: 'active' }
+        ]
+      }, {
+        id: 1,
+        name: 1,
+        status: 1,
+        remainingTime: 1,
+        actualAmount: 1,
+        manualDispensingActive: 1,
+        partOfCombinedDispensing: 1,
+        mode: 1
+      }).lean();
+
+      res.status(200).json({
+        success: true,
+        data: {
+          isActive,
+          autoDosingActive,
+          activeFertilizers,
+          hasActiveFertilizers: activeFertilizers.length > 0
         }
-        
-        const fertilizer = fertilizers[i];
-        fertilizerDispensingProcess.currentStep = i + 1;
-        
-        // NEW: Remove this fertilizer from waiting list since we're starting it now
-        const currentFertilizerId = fertilizer.id;
-        const remainingWaitingIds = waitingFertilizerIds.filter(id => id !== currentFertilizerId);
-        
-        // Broadcast step update with updated waiting list
-        broadcastFertilizerProgress({
-          isDispensing: true,
-          currentStep: i + 1,
-          totalSteps: fertilizers.length,
-          currentFertilizer: currentFertilizerId,
-          dispensingDelay,
-          remainingTime: fertilizer.amount, // Initially set to amount
-          waitingFertilizerIds: remainingWaitingIds // Add updated waiting list
-        });
-        
-        // Find the actuator
-        const actuator = await Actuator.findOne({ id: currentFertilizerId });
-        if (!actuator) {
-          console.error(`Fertilizer pump not found: ${currentFertilizerId}`);
-          continue;
-        }
-        
-        // Activate the pump
-        console.log(`Activating fertilizer pump ${actuator.id} for ${fertilizer.amount}mL`);
-        
-        // Calculate dispensing time based on the pump's actual flow rate
-        const flowRate = actuator.flowRate || fertilizer.flowRate || 60; // ml/minute, use actuator rate, then request rate, or default
-        const dispenseTimeSeconds = Math.max(3, (fertilizer.amount / (flowRate / 60))); // Convert ml/min to ml/sec, minimum 3 seconds
-        
-        console.log(`Using flow rate of ${flowRate}ml/min, calculated dispense time: ${dispenseTimeSeconds.toFixed(1)}s for ${fertilizer.amount}mL`);
-        
-        await this.updateStatus(actuator.id, {
-          status: 'active',
-          mode: 'manual',
-          duration: dispenseTimeSeconds, // Use calculated time based on flow rate
-          remainingTime: dispenseTimeSeconds
-        });
-        
-        // Wait for the dispense to complete, updating progress every second
-        const startTime = Date.now();
-        const endTime = startTime + (dispenseTimeSeconds * 1000);
-        
-        while (Date.now() < endTime && !fertilizerDispensingProcess.stopRequested) {
-          const elapsed = (Date.now() - startTime) / 1000;
-          const remaining = Math.max(0, dispenseTimeSeconds - elapsed);
-          
-          // Broadcast progress update every second with waiting fertilizers
-          broadcastFertilizerProgress({
-            isDispensing: true,
-            currentStep: i + 1,
-            totalSteps: fertilizers.length,
-            currentFertilizer: currentFertilizerId,
-            remainingTime: remaining,
-            progress: Math.min(100, (elapsed / dispenseTimeSeconds) * 100),
-            waitingFertilizerIds: remainingWaitingIds // Include waiting list
-          });
-          
-          await new Promise(resolve => setTimeout(resolve, 1000)); // Update every second
-        }
-        
-        // Set back to idle
-        await this.updateStatus(actuator.id, {
-          status: 'idle',
-          mode: 'manual'
-        });
-        
-        results.push({
-          id: actuator.id,
-          name: actuator.name,
-          amount: fertilizer.amount,
-          nutrientType: actuator.nutrientType || 'Fertilizer',
-          dispensed: true
-        });
-        
-        // Wait for the specified delay before moving to the next fertilizer
-        if (i < fertilizers.length - 1 && dispensingDelay && !fertilizerDispensingProcess.stopRequested) {
-          // Broadcast delay status with waiting fertilizers
-          broadcastFertilizerProgress({
-            isDispensing: true,
-            currentStep: i + 1,            totalSteps: fertilizers.length,
-            inDelay: true,
-            dispensingDelay,
-            remainingTime: dispensingDelay,
-            waitingFertilizerIds: waitingFertilizerIds.slice(i + 1)          });
-          
-          // Wait with updates every second
-          for (let d = dispensingDelay; d > 0 && !fertilizerDispensingProcess.stopRequested; d--) {
-            broadcastFertilizerProgress({
-              isDispensing: true,
-              currentStep: i + 1,
-              totalSteps: fertilizers.length,
-              inDelay: true,
-              remainingTime: d,
-              waitingFertilizerIds: waitingFertilizerIds.slice(i + 1) // Only include fertilizers that haven't been processed yet
-            });
-            
-            await new Promise(resolve => setTimeout(resolve, 1000));
-          }
-        }
+      });
+    } catch (error) {
+      res.status(500).json({
+        success: false,
+        message: error.message || 'Failed to get fertilizer dispensing status'
+      });
+    }
+  });
+
+  // API endpoint to get pending dispensing records
+  getPendingDispensingRecords = asyncHandler(async (req, res) => {
+    try {
+      const records = manualDosingService.getPendingRecords();
+      res.status(200).json({ 
+        success: true, 
+        data: { 
+          count: records.length, 
+          records 
+        } 
+      });
+    } catch (error) {
+      res.status(500).json({
+        success: false,
+        message: error.message || 'Failed to get pending dispensing records'
+      });
+    }
+  });
+
+  // API endpoint to manually save pending dispensing records
+  savePendingDispensingRecords = asyncHandler(async (req, res) => {
+    try {
+      const result = await manualDosingService.savePendingRecordsToDatabase();
+      res.status(200).json({ 
+        success: true, 
+        data: result,
+        message: `Successfully saved ${result.saved} dispensing records to database`
+      });
+    } catch (error) {
+      res.status(500).json({
+        success: false,
+        message: error.message || 'Failed to save pending dispensing records'
+      });
+    }
+  });
+
+  // API endpoint to get pending auto-dosing records
+  getPendingAutoDosingRecords = asyncHandler(async (req, res) => {
+    try {
+      const autoDosingManager = require('../services/AutoDosingManager');
+      const records = autoDosingManager.getPendingAutoDosingRecords();
+      res.status(200).json({ 
+        success: true, 
+        data: { 
+          count: records.length, 
+          records 
+        } 
+      });
+    } catch (error) {
+      res.status(500).json({
+        success: false,
+        message: error.message || 'Failed to get pending auto-dosing records'
+      });
+    }
+  });
+
+  // API endpoint to manually save pending auto-dosing records
+  savePendingAutoDosingRecords = asyncHandler(async (req, res) => {
+    try {
+      const autoDosingManager = require('../services/AutoDosingManager');
+      const result = await autoDosingManager.savePendingAutoDosingRecordsToDatabase();
+      res.status(200).json({ 
+        success: true, 
+        data: result,
+        message: `Successfully saved ${result.saved} auto-dosing records to database`
+      });
+    } catch (error) {
+      res.status(500).json({
+        success: false,
+        message: error.message || 'Failed to save pending auto-dosing records'
+      });
+    }
+  });
+  
+  // API endpoint for starting auto-dosing
+  startAutoDosingApi = asyncHandler(async (req, res) => {
+    try {
+      const result = await autoDosingManager.startAutoDosing(req.body);
+      res.status(200).json({ success: true, data: result });
+    } catch (error) {
+      res.status(500).json({ 
+        success: false, 
+        message: error.message || 'Failed to start auto-dosing' 
+      });
+    }
+  });
+  
+  // API endpoint for stopping auto-dosing
+  stopAutoDosingApi = asyncHandler(async (req, res) => {
+    try {
+      const result = await autoDosingManager.stopAutoDosing();
+      res.status(200).json({ success: true, data: result });
+    } catch (error) {
+      res.status(500).json({
+        success: false,
+        message: error.message || 'Failed to stop auto-dosing'
+      });
+    }
+  });
+  
+  // API endpoint for getting auto-dosing status
+  getAutoDosingStatusApi = asyncHandler(async (req, res) => {
+    try {
+      const status = autoDosingManager.getAutoDosingStatus();
+      res.status(200).json({ success: true, data: status });
+    } catch (error) {
+      res.status(500).json({
+        success: false,
+        message: error.message || 'Failed to get auto-dosing status'
+      });
+    }
+  });
+
+  getActuatorDefaults(actuatorType) {
+  const baseDefaults = {
+    status: 'idle',
+    mode: 'manual',
+    enabled: true,
+    duration: 0,
+    elapsedTime: 0,
+    remainingTime: 0,
+    startTime: null,
+    overrideMode: false,
+    triggeredByRule: null,
+    previousMode: null,
+    isPartOfSequence: false,
+    sequencePosition: 0,
+    totalInSequence: 0,
+    dispensingDelay: 0,
+    currentRun: null,
+    schedule: {
+      enabled: false,
+      activeDays: [],
+      interval: { hours: 0, minutes: 0, seconds: 0 },
+      duration: { hours: 0, minutes: 0, seconds: 0 }
+    },
+    nextScheduledRun: null,
+    lastRun: null
+  };
+
+  const typeSpecificDefaults = {
+    'fertilizer-pump': {
+      ...baseDefaults,
+      flowRate: 60.0,
+      fertilizerAmount: 1.0,
+      waterAmount: 1.0,
+      nutrientType: ''
+    },
+    'ph-pump': {
+      ...baseDefaults,
+      flowRate: 60.0,
+      direction: 'up' // Default direction
+    },
+    'sensor-pump': {
+      ...baseDefaults,
+      flowRate: 60.0,
+      lastReading: null
+    },
+    'chiller': {
+      ...baseDefaults,
+      chillerSettings: {
+        surgeProtectionEnabled: true,
+        surgeProtectionDelay: 300, // 5 minutes
+        lastStoppedTime: null
       }
-      
-      // Make sure we always broadcast completion and reset state, even if the loop completes normally
-      if (!fertilizerDispensingProcess.stopRequested) {
-        console.log('Fertilizer dispensing completed normally, sending completion broadcast');
+    },
+    'fan': {
+      ...baseDefaults
+    },
+    'pump': {
+      ...baseDefaults,
+      flowRate: 60.0
+    }
+  };
+
+  return typeSpecificDefaults[actuatorType] || baseDefaults;
+}
+
+resetIndividualActuator = asyncHandler(async (req, res) => {
+  const { actuatorId, options } = req.body;
+  
+  try {
+    if (!actuatorId) {
+      return res.status(400).json({
+        success: false,
+        message: 'Actuator ID is required'
+      });
+    }
+
+    const actuator = await Actuator.findOne({ id: actuatorId });
+    if (!actuator) {
+      return res.status(404).json({
+        success: false,
+        message: 'Actuator not found'
+      });
+    }
+
+    // Store original state for comparison
+    const originalState = actuator.toObject();
+
+    // Get default values for this actuator type
+    const defaults = getActuatorDefaults(actuator.type);
+    const updateData = {};
+    let resetActions = [];
+
+    // Process each reset option
+    Object.keys(options).forEach(option => {
+      if (options[option] === true) {
+        const fieldsToReset = getResetFields(option);
         
-        // Restore irrigation pump to its previous mode with enhanced error handling
-        try {
-          await this.restoreIrrigationPumpMode();
-        } catch (pumpError) {
-          console.error('Error restoring irrigation pump mode after completion:', pumpError);
-          // Continue with completion broadcasting even if pump restoration fails
-        }
-        
-        // Deactivate sensor pump after dispensing is complete - added retry logic
-        try {
-          console.log('Attempting to deactivate sensor pump...');
-          const deactivateResult = await this.deactivateSensorPump();
-          if (!deactivateResult) {
-            console.warn('First deactivation attempt failed, retrying...');
-            // Wait a moment and retry
-            await new Promise(resolve => setTimeout(resolve, 1000));
-            await this.deactivateSensorPump();
-          }
-        } catch (pumpError) {
-          console.error('Error deactivating sensor pump after completion:', pumpError);
-          // Still try one final direct approach
-          try {
-            const emergencyPump = await Actuator.findOne({ type: "sensor-pump" });
-            if (emergencyPump) {
-              await this.updateStatus(emergencyPump.id, { status: 'idle', mode: 'manual' });
+        fieldsToReset.forEach(field => {
+          if (defaults.hasOwnProperty(field)) {
+            // Special handling for certain fields
+            if (field === 'activityLog') {
+              updateData[field] = [];
+            } else if (field === 'schedule') {
+              updateData[field] = { ...defaults[field] };
+            } else if (field === 'chillerSettings' && actuator.type === 'chiller') {
+              updateData[field] = { ...defaults[field] };
+            } else if (field === 'nutrientType' && actuator.type === 'fertilizer-pump') {
+              // Only reset nutrientType if option is specifically for pump settings
+              if (option === 'pumpSettings') {
+                updateData[field] = defaults[field];
+              }
+            } else if (field === 'flowRate') {
+              // Handle flowRate based on actuator type
+              if (actuator.type === 'ph-pump' && option === 'pumpSettings') {
+                updateData[field] = defaults[field];
+              } else if (actuator.type === 'fertilizer-pump' && option === 'pumpSettings') {
+                updateData[field] = defaults[field];
+              } else if (actuator.type === 'sensor-pump' && option === 'pumpSettings') {
+                updateData[field] = defaults[field];
+              }
+            } else {
+              updateData[field] = defaults[field];
             }
-          } catch (finalError) {
-            console.error('Final deactivation attempt failed:', finalError);
           }
-        }
-        
-        // Broadcast completion - no more waiting fertilizers
-        broadcastFertilizerProgress({
-          isDispensing: false,
-          currentStep: fertilizers.length,
-          totalSteps: fertilizers.length,
-          completed: true,
-          waitingFertilizerIds: [] // Empty waiting list on completion
         });
+        
+        resetActions.push(option);
       }
-      
-      // Reset the global state - moved outside the conditional to always execute
-      console.log('Resetting fertilizer dispensing process state');
-      fertilizerDispensingProcess = {
-        active: false,
-        stopRequested: false,
-        sensorPumpActive: false
-      };
-      
-      return { fertilizers: results };
-    } catch (error) {
-      console.error('Error handling combined fertilizer:', error);
-      
-      // Always attempt to restore irrigation pump even on error
-      try {
-        await this.restoreIrrigationPumpMode();
-      } catch (pumpError) {
-        console.warn('Failed to restore irrigation pump after fertilizer error:', pumpError);
-      }
-      
-      // Always attempt to deactivate sensor pump even on error
-      try {
-        await this.deactivateSensorPump();
-      } catch (pumpError) {
-        console.warn('Failed to deactivate sensor pump after fertilizer error:', pumpError);
-        // One last try with direct method
-        try {
-          const emergencyPump = await Actuator.findOne({ type: "sensor-pump" });
-          if (emergencyPump) {
-            await this.updateStatus(emergencyPump.id, { status: 'idle', mode: 'manual' });
-          }
-        } catch (emergencyError) {
-          console.error('Emergency sensor pump deactivation failed:', emergencyError);
-        }
-      }
-      
-      // Broadcast error state
-      broadcastFertilizerProgress({
-        isDispensing: false,
-        error: error.message,
-        waitingFertilizerIds: [] // Clear waiting list on error
-      });
-      
-      // Reset the global state
-      fertilizerDispensingProcess = {
-        active: false,
-        stopRequested: false
-      };
-      
-      throw error;
-    }
-  }
+    });
 
-  // Add method to stop fertilizer dispensing
-  async stopFertilizerDispensing() {
-    try {
-      console.log('Stopping fertilizer dispensing process');
-      
-      // Set stop flag
-      fertilizerDispensingProcess.stopRequested = true;
-      
-      // Find any active fertilizer pumps and stop them
-      const activePumps = await Actuator.find({ 
-        type: 'fertilizer-pump',
-        status: 'active'
-      });
-      
-      console.log(`Found ${activePumps.length} active fertilizer pumps to stop`);
-      
-      // Create promises array for stopping all pumps in parallel
-      const stopPromises = activePumps.map(pump => 
-        this.updateStatus(pump.id, {
-          status: 'idle',
-          mode: 'manual'
-        }).catch(err => {
-          console.warn(`Failed to stop pump ${pump.id}: ${err.message}`);
-          return null;
-        })
-      );
-      
-      // Wait for all stop operations to complete
-      await Promise.all(stopPromises);
-      
-      // Restore irrigation pump to its previous mode with enhanced error handling
-      try {
-        await this.restoreIrrigationPumpMode();
-      } catch (pumpError) {
-        console.error('Error restoring irrigation pump mode after stopping:', pumpError);
-        // Continue with process even if pump restoration fails
-      }
-      
-      // Deactivate sensor pump when dispensing is stopped
-      try {
-        await this.deactivateSensorPump();
-      } catch (pumpError) {
-        console.error('Error deactivating sensor pump after stopping:', pumpError);
-        // Continue with process even if pump deactivation fails
-      }
-      
-      return {
-        status: 'stopped',
-        timestamp: new Date().toISOString(),
-        message: 'Fertilizer dispensing process stopped successfully'
-      };
-    } catch (error) {
-      console.error('Error stopping fertilizer dispensing:', error);
-      
-      // Try to restore/deactivate pumps even if there was an error
-      try {
-        await this.restoreIrrigationPumpMode();
-        await this.deactivateSensorPump();
-      } catch (pumpError) {
-        console.warn('Failed to manage pumps after stop error:', pumpError);
-      }
-      
-      throw error;
+    // Always reset sequence-related fields when resetting status or mode
+    if (options.status || options.mode) {
+      updateData.isPartOfSequence = defaults.isPartOfSequence;
+      updateData.sequencePosition = defaults.sequencePosition;
+      updateData.totalInSequence = defaults.totalInSequence;
     }
-  }
 
-  // Start auto-dosing process
-  async startAutoDosing(config) {
-    try {
-      console.log('Starting auto-dosing with config:', config);
-      
-      // Validate required fields
-      if (!config.targetEC || !config.checkInterval || !config.fertilizers || !config.waterVolume) {
-        throw new Error('Missing required auto-dosing parameters');
+    // Apply updates
+    const updatedActuator = await Actuator.findOneAndUpdate(
+      { id: actuatorId },
+      { $set: updateData },
+      { new: true, runValidators: true }
+    );
+
+    // Broadcast the update
+    broadcastActuatorUpdate(updatedActuator);
+
+    res.json({
+      success: true,
+      message: `${actuator.name} reset successfully`,
+      data: {
+        actuator: updatedActuator,
+        resetActions,
+        appliedDefaults: updateData,
+        changes: Object.keys(updateData).length
       }
-      
-      // Stop any existing auto-dosing first
-      if (autoDosingState.active) {
-        await this.stopAutoDosing();
-      }
-      
-      // Disable irrigation pump before starting auto-dosing
-      await this.findAndDisableIrrigationPump();
-      
-      // Activate sensor pump for mixing
-      await this.findAndActivateSensorPump();
-      
-      // Convert and validate the targetEC value - ensure it's in mS/cm format
-      let targetEC = parseFloat(config.targetEC);
-      if (isNaN(targetEC)) {
-        targetEC = 2.0; // Default if invalid
-        console.warn(`Invalid targetEC value: ${config.targetEC}, using default: ${targetEC}`);
-      } else if (targetEC > 100) {
-        // If the targetEC is given in μS/cm format, convert to mS/cm
-        targetEC = targetEC / 1000;
-        console.log(`Converting targetEC from μS/cm to mS/cm: ${targetEC}`);
-      }
-      
-      // Initialize auto-dosing state
-      autoDosingState = {
-        active: true,
-        targetEC: targetEC,
-        currentEC: config.currentEC ? this.convertToMSCM(parseFloat(config.currentEC)) : null,
-        waterVolume: parseFloat(config.waterVolume),
-        checkInterval: parseInt(config.checkInterval),
-        dispensingDelay: parseInt(config.dispensingDelay || 5),
-        lastCheck: Date.now(),
-        nextCheckTime: Date.now() + (parseInt(config.checkInterval) * 1000),
-        fertilizers: config.fertilizers,
-        recentlyActive: [], 
-        inMixingPhase: false,
-        mixingEndTime: null,
-        mixingTimeRemaining: null,
-        
-        // Initialize test-pulse parameters
-        testPulseActive: false,
-        testPulsePhase: null,
-        baselineEC: null,
-        testPulseEC: null,
-        testPulseAmount: config.testPulseAmount || 5, // Default 5mL test pulse
-        ecSensitivity: null,
-        calculatedDose: null,
-        phasesCompleted: []
+    });
+
+  } catch (error) {
+    console.error('Error resetting individual actuator:', error);
+    res.status(500).json({
+      success: false,
+      message: error.message || 'Failed to reset actuator'
+    });
+  }
+});
+
+// Update the resetAllActuators method
+resetAllActuators = asyncHandler(async (req, res) => {
+  const { options } = req.body;
+  
+  try {
+    const actuators = await Actuator.find({});
+    let resetCount = 0;
+    let resetActions = [];
+    const resetResults = [];
+
+    for (const actuator of actuators) {
+      const defaults = getActuatorDefaults(actuator.type);
+      const updateData = {};
+
+      // Map bulk options to individual reset fields
+      const fieldMappings = {
+        stopAll: ['status'],
+        resetModes: ['mode'],
+        clearSchedules: ['schedule'],
+        resetSpecialSettings: ['chillerSettings', 'pumpSettings'],
+        clearActivityLogs: ['activityLogs']
       };
-      
-      console.log('Auto-dosing initialized with state:', {
-        ...autoDosingState,
-        targetEC: `${autoDosingState.targetEC} mS/cm`,
-        currentEC: autoDosingState.currentEC ? `${autoDosingState.currentEC} mS/cm` : 'Not set yet'
-      });
-      
-      // Perform initial EC check with proper error handling
-      try {
-        await this.checkAndAdjustEC();
-      } catch (checkError) {
-        console.error('Error during initial EC check:', checkError);
-        // Continue anyway - we'll retry on next cycle
-      }
-      
-      return {
-        success: true,
-        message: 'Auto-dosing started successfully with test-pulse method',
-        status: this.getAutoDosingStatus()
-      };
-    } catch (error) {
-      console.error('Error starting auto-dosing:', error);
-      
-      // Try to deactivate sensor pump on error
-      try {
-        await this.deactivateSensorPump();
-      } catch (pumpError) {
-        console.warn('Failed to deactivate sensor pump after auto-dosing start error:', pumpError);
-      }
-      
-      autoDosingState.active = false;
-      throw error;
-    }
-  }
-  
-  // Stop auto-dosing process
-  async stopAutoDosing() {
-    try {
-      console.log('Stopping auto-dosing process');
-      
-      // Set active flag to false
-      autoDosingState.active = false;
-      
-      // Stop any active fertilizer pumps
-      const activePumps = await Actuator.find({ 
-        type: 'fertilizer-pump',
-        status: 'active'
-      });
-      
-      console.log(`Found ${activePumps.length} active fertilizer pumps to stop`);
-      
-      // Create promises array for stopping all pumps in parallel
-      const stopPromises = activePumps.map(pump => 
-        this.updateStatus(pump.id, {
-          status: 'idle',
-          mode: 'manual'
-        }).catch(err => {
-          console.warn(`Failed to stop pump ${pump.id}: ${err.message}`);
-          return null;
-        })
-      );
-      
-      // Wait for all stop operations to complete
-      await Promise.all(stopPromises);
-      
-      // Restore irrigation pump mode
-      try {
-        await this.restoreIrrigationPumpMode();
-      } catch (pumpError) {
-        console.error('Error restoring irrigation pump mode after stopping auto-dosing:', pumpError);
-      }
-      
-      // Deactivate sensor pump
-      try {
-        await this.deactivateSensorPump();
-      } catch (pumpError) {
-        console.error('Error deactivating sensor pump after stopping auto-dosing:', pumpError);
-      }
-      
-      // Clear any auto-dosing broadcasting
-      broadcastFertilizerProgress({
-        isDispensing: false,
-        autoDosingMode: true,
-        stopped: true,
-        message: 'Auto-dosing stopped by user'
-      });
-      
-      return {
-        status: 'stopped',
-        timestamp: new Date().toISOString(),
-        message: 'Auto-dosing process stopped successfully'
-      };
-    } catch (error) {
-      console.error('Error stopping auto-dosing:', error);
-      
-      // Try to restore/deactivate pumps even if there was an error
-      try {
-        await this.restoreIrrigationPumpMode();
-        await this.deactivateSensorPump();
-      } catch (pumpError) {
-        console.warn('Failed to manage pumps after auto-dosing stop error:', pumpError);
-      }
-      
-      throw error;
-    }
-  }
-  
-  // Check EC and adjust if needed - updated with test-pulse logic
-  async checkAndAdjustEC() {
-    try {
-      if (!autoDosingState.active) {
-        console.log('Auto-dosing is not active, aborting EC check');
-        return;
-      }
-      
-      console.log('Checking EC level for auto-dosing adjustment');
-      
-      // Update last check time
-      autoDosingState.lastCheck = Date.now();
-      
-      // Get latest EC reading from sensors (already converted to mS/cm)
-      let latestEC = await this.getLatestECReading();
-      
-      // Store current EC value
-      autoDosingState.currentEC = latestEC;
-      
-      // Calculate EC gap (positive means need to add more fertilizer)
-      const ecGap = autoDosingState.targetEC - latestEC;
-      console.log(`Current EC: ${latestEC} mS/cm, Target EC: ${autoDosingState.targetEC} mS/cm, Gap: ${ecGap.toFixed(2)} mS/cm`);
-      
-      // If EC is already at or above target, no adjustment needed
-      if (ecGap <= 0.2) {
-        console.log('EC is at or near target, no adjustment needed');
-        
-        // Set next check time based on check interval
-        this.scheduleNextECCheck();
-        
-        // Broadcast status update with current values
-        broadcastFertilizerProgress({
-          isDispensing: false,
-          autoDosingMode: true,
-          testPulseComplete: autoDosingState.testPulseActive, // Include if we just completed a test pulse
-          currentEC: autoDosingState.currentEC,
-          targetEC: autoDosingState.targetEC,
-          ecGap: ecGap,
-          progress: (latestEC / autoDosingState.targetEC) * 100,
-          nextCheckTime: autoDosingState.nextCheckTime
-        });
-        
-        // Reset test pulse flag if we're done
-        autoDosingState.testPulseActive = false;
-        autoDosingState.testPulsePhase = null;
-        
-        return;
-      }
-      
-      // If not in test-pulse mode and EC gap is significant, start test-pulse sequence
-      if (!autoDosingState.testPulseActive && ecGap > 0.2) {
-        console.log('EC is below target, starting test-pulse sequence');
-        await this.startTestPulseSequence();
-        return;
-      }
-      
-      // If already in test-pulse mode, advance to next phase
-      if (autoDosingState.testPulseActive) {
-        await this.advanceTestPulsePhase();
-      }
-    } catch (error) {
-      console.error('Error during EC check and adjust:', error);
-      
-      // Schedule next check despite error
-      this.scheduleNextECCheck();
-    }
-  }
-  
-  // Schedule the next EC check
-  scheduleNextECCheck() {
-    // Calculate next check time
-    const now = Date.now();
-    autoDosingState.nextCheckTime = now + (autoDosingState.checkInterval * 1000);
-    console.log(`Next EC check scheduled for: ${new Date(autoDosingState.nextCheckTime).toLocaleTimeString()}`);
-  }
-  
-  // Start the test-pulse dosing sequence
-  async startTestPulseSequence() {
-    try {
-      // Initialize test-pulse state
-      autoDosingState.testPulseActive = true;
-      autoDosingState.testPulsePhase = 'baseline';
-      autoDosingState.baselineEC = autoDosingState.currentEC;
-      autoDosingState.phasesCompleted = [];
-      
-      console.log('Started test-pulse sequence with baseline EC:', autoDosingState.baselineEC);
-      
-      // Broadcast start of test-pulse sequence
-      broadcastFertilizerProgress({
-        isDispensing: false,
-        autoDosingMode: true,
-        testPulseActive: true,
-        testPulsePhase: 'baseline',
-        baselineEC: autoDosingState.baselineEC,
-        currentEC: autoDosingState.currentEC,
-        targetEC: autoDosingState.targetEC,
-        message: 'Measuring baseline EC level'
-      });
-      
-      // Move to test-pulse phase immediately
-      await this.advanceTestPulsePhase();
-    } catch (error) {
-      console.error('Error starting test-pulse sequence:', error);
-      autoDosingState.testPulseActive = false;
-      this.scheduleNextECCheck();
-    }
-  }
-  
-  // Advance to the next phase of the test-pulse sequence
-  async advanceTestPulsePhase() {
-    try {
-      if (!autoDosingState.testPulseActive) {
-        console.log('Test-pulse not active, cannot advance phase');
-        return;
-      }
-      
-      const currentPhase = autoDosingState.testPulsePhase;
-      console.log(`Advancing test-pulse phase from: ${currentPhase}`);
-      
-      // Add current phase to completed phases
-      if (currentPhase && !autoDosingState.phasesCompleted.includes(currentPhase)) {
-        autoDosingState.phasesCompleted.push(currentPhase);
-      }
-      
-      switch (currentPhase) {
-        case 'baseline':
-          // Next step: Deliver test pulse
-          autoDosingState.testPulsePhase = 'test-pulse';
-          await this.executeTestPulsePhase();
-          break;
+
+      Object.keys(options).forEach(bulkOption => {
+        if (options[bulkOption] === true) {
+          const resetFieldGroups = fieldMappings[bulkOption] || [];
           
-        case 'test-pulse':
-          // Next step: Enter mixing phase
-          autoDosingState.testPulsePhase = 'measuring';
-          await this.executeTestPulsePhase();
-          break;
-          
-        case 'measuring':
-          // Next step: Calculate sensitivity
-          autoDosingState.testPulsePhase = 'calculation';
-          await this.executeTestPulsePhase();
-          break;
-          
-        case 'calculation':
-          // Next step: Deliver final dose
-          autoDosingState.testPulsePhase = 'final-dose';
-          await this.executeTestPulsePhase();
-          break;
-          
-        case 'final-dose':
-          // Sequence complete
-          console.log('Test-pulse sequence complete');
-          autoDosingState.testPulseActive = false;
-          autoDosingState.testPulsePhase = null;
-          
-          // Enter final mixing phase
-          autoDosingState.inMixingPhase = true;
-          autoDosingState.mixingEndTime = Date.now() + (autoDosingState.checkInterval * 1000);
-          autoDosingState.mixingTimeRemaining = autoDosingState.checkInterval;
-          autoDosingState.nextCheckTime = autoDosingState.mixingEndTime;
-          
-          // Start mixing countdown
-          this.startMixingCountdown();
-          
-          // Broadcast completion
-          broadcastFertilizerProgress({
-            isDispensing: false,
-            autoDosingMode: true,
-            testPulseActive: false,
-            testPulseComplete: true,
-            mixingState: true,
-            mixingTimeRemaining: autoDosingState.checkInterval,
-            currentEC: autoDosingState.currentEC,
-            targetEC: autoDosingState.targetEC,
-            message: 'Test-pulse sequence complete, waiting for mixing'
+          resetFieldGroups.forEach(fieldGroup => {
+            const fieldsToReset = getResetFields(fieldGroup);
+            
+            fieldsToReset.forEach(field => {
+              if (defaults.hasOwnProperty(field)) {
+                // Apply same special handling as individual reset
+                if (field === 'activityLog') {
+                  updateData[field] = [];
+                } else if (field === 'schedule') {
+                  updateData[field] = { ...defaults[field] };
+                } else if (field === 'chillerSettings' && actuator.type === 'chiller') {
+                  updateData[field] = { ...defaults[field] };
+                } else if (['flowRate', 'fertilizerAmount', 'waterAmount', 'nutrientType', 'dispensingDelay'].includes(field)) {
+                  // Only reset pump-specific fields for pump types
+                  if ((actuator.type === 'fertilizer-pump' && ['flowRate', 'fertilizerAmount', 'waterAmount', 'nutrientType', 'dispensingDelay'].includes(field)) ||
+                      (actuator.type === 'ph-pump' && field === 'flowRate') ||
+                      (actuator.type === 'sensor-pump' && field === 'flowRate')) {
+                    updateData[field] = defaults[field];
+                  }
+                } else {
+                  updateData[field] = defaults[field];
+                }
+              }
+            });
           });
-          break;
-          
-        default:
-          console.log('Unknown test-pulse phase:', currentPhase);
-          // Reset sequence on error
-          autoDosingState.testPulseActive = false;
-          autoDosingState.testPulsePhase = null;
-          this.scheduleNextECCheck();
-      }
-    } catch (error) {
-      console.error('Error advancing test-pulse phase:', error);
-      // Reset on error
-      autoDosingState.testPulseActive = false;
-      autoDosingState.testPulsePhase = null;
-      this.scheduleNextECCheck();
-    }
-  }
-  
-  // Execute the current phase of the test-pulse sequence
-  async executeTestPulsePhase() {
-    try {
-      const phase = autoDosingState.testPulsePhase;
-      console.log(`Executing test-pulse phase: ${phase}`);
-      
-      switch (phase) {
-        case 'test-pulse':
-          // Disable irrigation pump before test pulse dispensing
-          await this.findAndDisableIrrigationPump();
-          
-          // Deliver the test pulse
-          console.log('Delivering test pulse of', autoDosingState.testPulseAmount, 'mL');
-          
-          // Prepare fertilizers with test-pulse amount
-          const testPulseFertilizers = autoDosingState.fertilizers
-            .filter(f => f.id)
-            .map(async fert => {
-              const actuator = await Actuator.findOne({ id: fert.id });
-              if (!actuator) return null;
-              
-              return {
-                id: fert.id,
-                name: actuator.name,
-                amount: autoDosingState.testPulseAmount,
-                nutrientType: actuator.nutrientType || 'Fertilizer',
-                flowRate: actuator.flowRate || 60
-              };
-            });
-          
-          // Resolve promises and filter out nulls
-          const fertilizersToDispense = (await Promise.all(testPulseFertilizers)).filter(f => f !== null);
-          
-          if (fertilizersToDispense.length > 0) {
-            // Broadcast start of test pulse
-            broadcastFertilizerProgress({
-              isDispensing: true,
-              autoDosingMode: true,
-              testPulseActive: true,
-              testPulsePhase: 'test-pulse',
-              message: 'Delivering test pulse'
-            });
-            
-            // Dispense test pulse
-            await this.dispenseFertilizersForAutoDosing(fertilizersToDispense, 'test-pulse');
-            
-            // Now enter the measuring phase by setting up mixing
-            autoDosingState.inMixingPhase = true;
-            autoDosingState.mixingEndTime = Date.now() + (autoDosingState.checkInterval * 1000);
-            autoDosingState.mixingTimeRemaining = autoDosingState.checkInterval;
-            
-            // Start mixing countdown to allow test pulse to mix
-            this.startMixingCountdown('measuring');
-            
-            // Broadcast mixing phase
-            broadcastFertilizerProgress({
-              isDispensing: false,
-              autoDosingMode: true,
-              testPulseActive: true,
-              testPulsePhase: 'measuring',
-              mixingState: true,
-              mixingTimeRemaining: autoDosingState.mixingTimeRemaining,
-              message: 'Mixing test pulse, waiting for EC to stabilize'
-            });
-          } else {
-            console.error('No valid fertilizers found for test pulse');
-            autoDosingState.testPulseActive = false;
-            this.scheduleNextECCheck();
+
+          if (!resetActions.includes(bulkOption)) {
+            resetActions.push(bulkOption);
           }
-          break;
-          
-        case 'measuring':
-          // Measure the EC after test pulse
-          const latestEC = await this.getLatestECReading();
-          autoDosingState.testPulseEC = latestEC;
-          console.log('Measured EC after test pulse:', latestEC);
-          
-          // Broadcast measurement result
-          broadcastFertilizerProgress({
-            isDispensing: false,
-            autoDosingMode: true,
-            testPulseActive: true,
-            testPulsePhase: 'measuring',
-            baselineEC: autoDosingState.baselineEC,
-            testPulseEC: autoDosingState.testPulseEC,
-            message: 'EC measurement after test pulse complete'
-          });
-          
-          // Move directly to calculation phase
-          autoDosingState.testPulsePhase = 'calculation';
-          await this.executeTestPulsePhase();
-          break;
-          
-        case 'calculation':
-          // Calculate EC sensitivity
-          const ecChange = autoDosingState.testPulseEC - autoDosingState.baselineEC;
-          
-          if (ecChange <= 0) {
-            console.warn('No EC change detected after test pulse, using default sensitivity');
-            // Use a conservative default if no change detected
-            autoDosingState.ecSensitivity = 0.02; // 0.02 EC units per mL
-          } else {
-            autoDosingState.ecSensitivity = ecChange / autoDosingState.testPulseAmount;
-          }
-          
-          console.log(`EC Sensitivity calculated: ${autoDosingState.ecSensitivity.toFixed(4)} EC units per mL`);
-          
-          // Calculate remaining dose needed
-          const remainingEcGap = autoDosingState.targetEC - autoDosingState.testPulseEC;
-          
-          if (remainingEcGap <= 0) {
-            console.log('EC target reached after test pulse, no additional dosing needed');
-            autoDosingState.calculatedDose = 0;
-            
-            // Skip final dose phase
-            autoDosingState.testPulseActive = false;
-            autoDosingState.testPulsePhase = null;
-            
-            // Schedule next check
-            this.scheduleNextECCheck();
-            
-            // Broadcast calculation result
-            broadcastFertilizerProgress({
-              isDispensing: false,
-              autoDosingMode: true,
-              testPulseActive: false,
-              testPulseComplete: true,
-              ecSensitivity: autoDosingState.ecSensitivity,
-              currentEC: autoDosingState.testPulseEC,
-              targetEC: autoDosingState.targetEC,
-              message: 'EC target reached after test pulse, no additional dose needed'
-            });
-            
-            return;
-          }
-          
-          // Calculate amount needed to reach target
-          autoDosingState.calculatedDose = Math.ceil(remainingEcGap / autoDosingState.ecSensitivity);
-          
-          // Apply reasonable limits to prevent over-dosing
-          const maxDoseLimit = 30; // Maximum 30mL per dose as safety limit
-          if (autoDosingState.calculatedDose > maxDoseLimit) {
-            console.warn(`Calculated dose (${autoDosingState.calculatedDose}mL) exceeds safety limit, capping at ${maxDoseLimit}mL`);
-            autoDosingState.calculatedDose = maxDoseLimit;
-          }
-          
-          console.log(`Calculated dose needed: ${autoDosingState.calculatedDose}mL`);
-          
-          // Broadcast calculation result
-          broadcastFertilizerProgress({
-            isDispensing: false,
-            autoDosingMode: true,
-            testPulseActive: true,
-            testPulsePhase: 'calculation',
-            ecSensitivity: autoDosingState.ecSensitivity,
-            calculatedDose: autoDosingState.calculatedDose,
-            baselineEC: autoDosingState.baselineEC,
-            testPulseEC: autoDosingState.testPulseEC,
-            targetEC: autoDosingState.targetEC,
-            message: `Calculated ${autoDosingState.calculatedDose}mL needed to reach target EC`
-          });
-          
-          // Move to final dose phase
-          autoDosingState.testPulsePhase = 'final-dose';
-          await this.executeTestPulsePhase();
-          break;
-          
-        case 'final-dose':
-          // No dose needed
-          if (autoDosingState.calculatedDose <= 0) {
-            console.log('No final dose needed');
-            
-            // Mark sequence complete
-            autoDosingState.testPulseActive = false;
-            autoDosingState.testPulsePhase = null;
-            
-            // Schedule next check
-            this.scheduleNextECCheck();
-            
-            return;
-          }
-          
-          // Disable irrigation pump before final dose dispensing
-          await this.findAndDisableIrrigationPump();
-          
-          console.log(`Delivering final dose of ${autoDosingState.calculatedDose}mL`);
-          
-          // Prepare fertilizers with calculated dose
-          const finalDoseFertilizers = autoDosingState.fertilizers
-            .filter(f => f.id)
-            .map(async fert => {
-              const actuator = await Actuator.findOne({ id: fert.id });
-              if (!actuator) return null;
-              
-              return {
-                id: fert.id,
-                name: actuator.name,
-                amount: autoDosingState.calculatedDose,
-                nutrientType: actuator.nutrientType || 'Fertilizer',
-                flowRate: actuator.flowRate || 60
-              };
-            });
-          
-          // Resolve promises and filter out nulls
-          const finalFertilizers = (await Promise.all(finalDoseFertilizers)).filter(f => f !== null);
-          
-          if (finalFertilizers.length > 0) {
-            // Broadcast start of final dose
-            broadcastFertilizerProgress({
-              isDispensing: true,
-              autoDosingMode: true,
-              testPulseActive: true,
-              testPulsePhase: 'final-dose',
-              calculatedDose: autoDosingState.calculatedDose,
-              message: 'Delivering final calculated dose'
-            });
-            
-            // Dispense final dose
-            await this.dispenseFertilizersForAutoDosing(finalFertilizers, 'final-dose');
-            
-            // Mark sequence as completed
-            autoDosingState.testPulsePhase = null;
-            autoDosingState.testPulseActive = false;
-            
-            // Set up final mixing phase
-            autoDosingState.inMixingPhase = true;
-            autoDosingState.mixingEndTime = Date.now() + (autoDosingState.checkInterval * 1000);
-            autoDosingState.mixingTimeRemaining = autoDosingState.checkInterval;
-            autoDosingState.nextCheckTime = autoDosingState.mixingEndTime;
-            
-            // Start mixing countdown
-            this.startMixingCountdown();
-            
-            // Broadcast completion
-            broadcastFertilizerProgress({
-              isDispensing: false,
-              autoDosingMode: true,
-              testPulseActive: false,
-              testPulseComplete: true,
-              mixingState: true,
-              mixingTimeRemaining: autoDosingState.checkInterval,
-              calculatedDose: autoDosingState.calculatedDose,
-              currentEC: autoDosingState.testPulseEC,
-              targetEC: autoDosingState.targetEC,
-              message: 'Final dose complete, waiting for mixing'
-            });
-          } else {
-            console.error('No valid fertilizers found for final dose');
-            autoDosingState.testPulseActive = false;
-            this.scheduleNextECCheck();
-          }
-          break;
-          
-        default:
-          console.warn('Unknown test-pulse phase:', phase);
-          autoDosingState.testPulseActive = false;
-          this.scheduleNextECCheck();
-      }
-    } catch (error) {
-      console.error(`Error executing test-pulse phase ${autoDosingState.testPulsePhase}:`, error);
-      autoDosingState.testPulseActive = false;
-      this.scheduleNextECCheck();
-    }
-  }
-  
-  // Modify mixing countdown to support test-pulse phases
-  startMixingCountdown(nextPhase = null) {
-    // Clear any existing countdown
-    if (autoDosingState.mixingCountdownTimer) {
-      clearInterval(autoDosingState.mixingCountdownTimer);
-    }
-    
-    // Start new countdown timer that updates every second
-    autoDosingState.mixingCountdownTimer = setInterval(() => {
-      if (!autoDosingState.active || 
-         (!autoDosingState.inMixingPhase && !autoDosingState.testPulseActive)) {
-        clearInterval(autoDosingState.mixingCountdownTimer);
-        return;
-      }
-      
-      const now = Date.now();
-      const remaining = Math.max(0, Math.round((autoDosingState.mixingEndTime - now) / 1000));
-      autoDosingState.mixingTimeRemaining = remaining;
-      
-      // Broadcast updated time every 5 seconds
-      if (remaining % 5 === 0 || remaining <= 10) {
-        broadcastFertilizerProgress({
-          isDispensing: false,
-          autoDosingMode: true,
-          mixingState: true,
-          testPulseActive: autoDosingState.testPulseActive,
-          testPulsePhase: autoDosingState.testPulsePhase,
-          mixingTimeRemaining: remaining,
-          currentEC: autoDosingState.currentEC,
-          targetEC: autoDosingState.targetEC
-        });
-      }
-      
-      // When mixing is complete, perform next action
-      if (remaining <= 0) {
-        clearInterval(autoDosingState.mixingCountdownTimer);
-        autoDosingState.inMixingPhase = false;
-        autoDosingState.mixingEndTime = null;
-        
-        if (autoDosingState.testPulseActive && nextPhase) {
-          // If in test-pulse mode, advance to the next specified phase
-          autoDosingState.testPulsePhase = nextPhase;
-          this.executeTestPulsePhase().catch(err => {
-            console.error(`Error during test-pulse phase ${nextPhase}:`, err);
-          });
-        } else if (autoDosingState.testPulseActive) {
-          // If in test-pulse mode but no specific next phase, just advance
-          this.advanceTestPulsePhase().catch(err => {
-            console.error('Error advancing test-pulse phase:', err);
-          });
-        } else {
-          // Regular auto-dosing process - trigger another EC check
-          this.checkAndAdjustEC().catch(err => {
-            console.error('Error during follow-up EC check:', err);
-          });
         }
-      }
-    }, 1000);
-  }
-  
-  // Modify dispenseFertilizersForAutoDosing to support test-pulse phases
-  async dispenseFertilizersForAutoDosing(fertilizers, phase = null) {
-    try {
-      console.log(`Starting fertilizer dispensing for ${phase || 'auto-dosing'}`);
-      
-      // Update state and broadcast start of dispensing
-      autoDosingState.lastDispensing = Date.now();
-      autoDosingState.recentlyActive = [];
-      
-      // Calculate total steps for progress tracking
-      const totalSteps = fertilizers.length;
-      
-      // Track waiting fertilizer IDs
-      const waitingFertilizerIds = fertilizers.map(f => f.id);
-      
-      // Broadcast initial dispensing state
-      broadcastFertilizerProgress({
-        isDispensing: true,
-        autoDosingMode: true,
-        testPulseActive: autoDosingState.testPulseActive,
-        testPulsePhase: autoDosingState.testPulsePhase,
-        currentStep: 0,
-        totalSteps: totalSteps,
-        dispensingDelay: autoDosingState.dispensingDelay,
-        waitingFertilizerIds,
-        currentEC: autoDosingState.currentEC,
-        targetEC: autoDosingState.targetEC
       });
-      
-      // Process fertilizers sequentially
-      for (let i = 0; i < fertilizers.length; i++) {
-        // Stop if auto-dosing was deactivated
-        if (!autoDosingState.active) {
-          console.log('Auto-dosing was stopped during dispensing');
-          break;
-        }
-        
-        const fertilizer = fertilizers[i];
-        const currentFertilizerId = fertilizer.id;
-        
-        // Remove this fertilizer from waiting list
-        const remainingWaitingIds = waitingFertilizerIds.filter(id => id !== currentFertilizerId);
-        
-        // Broadcast step update
-        broadcastFertilizerProgress({
-          isDispensing: true,
-          autoDosingMode: true,
-          testPulseActive: autoDosingState.testPulseActive,
-          testPulsePhase: autoDosingState.testPulsePhase,
-          currentStep: i + 1,
-          totalSteps: totalSteps,
-          currentFertilizer: currentFertilizerId,
-          dispensingDelay: autoDosingState.dispensingDelay,
-          waitingFertilizerIds: remainingWaitingIds,
-          currentEC: autoDosingState.currentEC,
-          targetEC: autoDosingState.targetEC
-        });
-        
-        // Get the actuator
-        const actuator = await Actuator.findOne({ id: currentFertilizerId });
-        if (!actuator) {
-          console.error(`Fertilizer pump not found: ${currentFertilizerId}`);
-          continue;
-        }
-        
-        // Track currently active fertilizer
-        autoDosingState.recentlyActive.push({
+
+      // Always reset sequence-related fields
+      updateData.isPartOfSequence = defaults.isPartOfSequence;
+      updateData.sequencePosition = defaults.sequencePosition;
+      updateData.totalInSequence = defaults.totalInSequence;
+
+      // Apply updates if there are any
+      if (Object.keys(updateData).length > 0) {
+        const updatedActuator = await Actuator.findOneAndUpdate(
+          { id: actuator.id },
+          { $set: updateData },
+          { new: true, runValidators: true }
+        );
+
+        // Broadcast the update
+        broadcastActuatorUpdate(updatedActuator);
+        resetCount++;
+
+        resetResults.push({
           id: actuator.id,
           name: actuator.name,
-          amount: fertilizer.amount,
-          nutrientType: actuator.nutrientType || 'Fertilizer'
+          type: actuator.type,
+          appliedDefaults: updateData,
+          changes: Object.keys(updateData).length
         });
-        
-        // Calculate dispensing time based on flow rate
-        const flowRate = actuator.flowRate || fertilizer.flowRate || 60; // ml/minute
-        const dispenseTimeSeconds = Math.max(3, (fertilizer.amount / (flowRate / 60))); // Convert ml/min to ml/sec, minimum 3 seconds
-        
-        console.log(`${phase || 'Auto-dosing'}: Dispensing ${fertilizer.amount}mL from ${actuator.name} with flow rate ${flowRate}ml/min (${dispenseTimeSeconds.toFixed(1)}s)`);
-        
-        // Activate the pump
-        await this.updateStatus(actuator.id, {
-          status: 'active',
-          mode: 'manual',
-          duration: dispenseTimeSeconds,
-          remainingTime: dispenseTimeSeconds
-        });
-        
-        // Wait for the dispense to complete, updating progress every second
-        const startTime = Date.now();
-        const endTime = startTime + (dispenseTimeSeconds * 1000);
-        
-        while (Date.now() < endTime && autoDosingState.active) {
-          const elapsed = (Date.now() - startTime) / 1000;
-          const remaining = Math.max(0, dispenseTimeSeconds - elapsed);
-          
-          // Broadcast progress update every second
-          broadcastFertilizerProgress({
-            isDispensing: true,
-            autoDosingMode: true,
-            testPulseActive: autoDosingState.testPulseActive,
-            testPulsePhase: autoDosingState.testPulsePhase,
-            currentStep: i + 1,
-            totalSteps: totalSteps,
-            currentFertilizer: currentFertilizerId,
-            remainingTime: remaining,
-            progress: Math.min(100, (elapsed / dispenseTimeSeconds) * 100),
-            waitingFertilizerIds: remainingWaitingIds,
-            currentEC: autoDosingState.currentEC,
-            targetEC: autoDosingState.targetEC
-          });
-          
-          await new Promise(resolve => setTimeout(resolve, 1000)); // Update every second
-        }
-        
-        // Set back to idle
-        await this.updateStatus(actuator.id, {
-          status: 'idle',
-          mode: 'manual'
-        });
-        
-        // Wait for the specified delay before moving to the next fertilizer
-        if (i < fertilizers.length - 1 && autoDosingState.dispensingDelay && autoDosingState.active) {
-          // Broadcast delay status
-          broadcastFertilizerProgress({
-            isDispensing: true,
-            autoDosingMode: true,
-            testPulseActive: autoDosingState.testPulseActive,
-            testPulsePhase: autoDosingState.testPulsePhase,
-            currentStep: i + 1,
-            totalSteps: totalSteps,
-            inDelay: true,
-            dispensingDelay: autoDosingState.dispensingDelay,
-            remainingTime: autoDosingState.dispensingDelay,
-            waitingFertilizerIds: remainingWaitingIds.slice(i + 1),
-            currentEC: autoDosingState.currentEC,
-            targetEC: autoDosingState.targetEC
-          });
-          
-          // Wait with updates every second
-          for (let d = autoDosingState.dispensingDelay; d > 0 && autoDosingState.active; d--) {
-            broadcastFertilizerProgress({
-              isDispensing: true,
-              autoDosingMode: true,
-              testPulseActive: autoDosingState.testPulseActive,
-              testPulsePhase: autoDosingState.testPulsePhase,
-              currentStep: i + 1,
-              totalSteps: totalSteps,
-              inDelay: true,
-              remainingTime: d,
-              waitingFertilizerIds: remainingWaitingIds.slice(i + 1),
-              currentEC: autoDosingState.currentEC,
-              targetEC: autoDosingState.targetEC
-            });
-            
-            await new Promise(resolve => setTimeout(resolve, 1000));
-          }
+      }
+    }
+
+    res.json({
+      success: true,
+      message: `${resetCount} actuators reset successfully`,
+      data: {
+        resetCount,
+        totalActuators: actuators.length,
+        resetActions,
+        resetResults,
+        summary: {
+          totalChanges: resetResults.reduce((sum, result) => sum + result.changes, 0),
+          affectedTypes: [...new Set(resetResults.map(r => r.type))]
         }
       }
-      
-      // Broadcast completion of dispensing phase
-      if (autoDosingState.active) {
-        broadcastFertilizerProgress({
-          isDispensing: false,
-          autoDosingMode: true,
-          testPulseActive: autoDosingState.testPulseActive,
-          testPulsePhase: autoDosingState.testPulsePhase,
-          currentStep: fertilizers.length,
-          totalSteps: totalSteps,
-          completed: true,
-          waitingFertilizerIds: [],
-          currentEC: autoDosingState.currentEC,
-          targetEC: autoDosingState.targetEC,
-          message: phase ? `${phase} dispensing complete` : 'Dispensing complete'
-        });
-      }
-      
-      console.log(`${phase || 'Auto-dosing'} dispensing sequence complete`);
-    } catch (error) {
-      console.error(`Error during ${phase || 'auto-dosing'} fertilizer dispensing:`, error);
-      
-      // Reset any active pumps
-      const activePumps = await Actuator.find({ 
-        type: 'fertilizer-pump',
-        status: 'active'
-      });
-      
-      const stopPromises = activePumps.map(pump => 
-        this.updateStatus(pump.id, {
-          status: 'idle',
-          mode: 'manual'
-        }).catch(err => {
-          console.warn(`Failed to stop pump ${pump.id}: ${err.message}`);
-          return null;
-        })
-      );
-      
-      await Promise.all(stopPromises);
-      
-      // Broadcast error
-      broadcastFertilizerProgress({
-        isDispensing: false,
-        autoDosingMode: true,
-        testPulseActive: autoDosingState.testPulseActive,
-        error: error.message,
-        waitingFertilizerIds: []
-      });
-      
-      throw error;
-    }
+    });
+
+  } catch (error) {
+    console.error('Error resetting all actuators:', error);
+    res.status(500).json({
+      success: false,
+      message: error.message || 'Failed to reset actuators'
+    });
   }
-  
-  // Update startAutoDosing to disable irrigation pump before starting
-  async startAutoDosing(config) {
-    try {
-      console.log('Starting auto-dosing with config:', config);
-      
-      // Validate required fields
-      if (!config.targetEC || !config.checkInterval || !config.fertilizers || !config.waterVolume) {
-        throw new Error('Missing required auto-dosing parameters');
-      }
-      
-      // Stop any existing auto-dosing first
-      if (autoDosingState.active) {
-        await this.stopAutoDosing();
-      }
-      
-      // Disable irrigation pump before starting auto-dosing
-      await this.findAndDisableIrrigationPump();
-      
-      // Activate sensor pump for mixing
-      await this.findAndActivateSensorPump();
-      
-      // Convert and validate the targetEC value - ensure it's in mS/cm format
-      let targetEC = parseFloat(config.targetEC);
-      if (isNaN(targetEC)) {
-        targetEC = 2.0; // Default if invalid
-        console.warn(`Invalid targetEC value: ${config.targetEC}, using default: ${targetEC}`);
-      } else if (targetEC > 100) {
-        // If the targetEC is given in μS/cm format, convert to mS/cm
-        targetEC = targetEC / 1000;
-        console.log(`Converting targetEC from μS/cm to mS/cm: ${targetEC}`);
-      }
-      
-      // Initialize auto-dosing state
-      autoDosingState = {
-        active: true,
-        targetEC: targetEC,
-        currentEC: config.currentEC ? this.convertToMSCM(parseFloat(config.currentEC)) : null,
-        waterVolume: parseFloat(config.waterVolume),
-        checkInterval: parseInt(config.checkInterval),
-        dispensingDelay: parseInt(config.dispensingDelay || 5),
-        lastCheck: Date.now(),
-        nextCheckTime: Date.now() + (parseInt(config.checkInterval) * 1000),
-        fertilizers: config.fertilizers,
-        recentlyActive: [], 
-        inMixingPhase: false,
-        mixingEndTime: null,
-        mixingTimeRemaining: null,
-        
-        // Initialize test-pulse parameters
-        testPulseActive: false,
-        testPulsePhase: null,
-        baselineEC: null,
-        testPulseEC: null,
-        testPulseAmount: config.testPulseAmount || 5, // Default 5mL test pulse
-        ecSensitivity: null,
-        calculatedDose: null,
-        phasesCompleted: []
-      };
-      
-      console.log('Auto-dosing initialized with state:', {
-        ...autoDosingState,
-        targetEC: `${autoDosingState.targetEC} mS/cm`,
-        currentEC: autoDosingState.currentEC ? `${autoDosingState.currentEC} mS/cm` : 'Not set yet'
-      });
-      
-      // Perform initial EC check with proper error handling
-      try {
-        await this.checkAndAdjustEC();
-      } catch (checkError) {
-        console.error('Error during initial EC check:', checkError);
-        // Continue anyway - we'll retry on next cycle
-      }
-      
-      return {
-        success: true,
-        message: 'Auto-dosing started successfully with test-pulse method',
-        status: this.getAutoDosingStatus()
-      };
-    } catch (error) {
-      console.error('Error starting auto-dosing:', error);
-      
-      // Try to deactivate sensor pump on error
-      try {
-        await this.deactivateSensorPump();
-      } catch (pumpError) {
-        console.warn('Failed to deactivate sensor pump after auto-dosing start error:', pumpError);
-      }
-      
-      autoDosingState.active = false;
-      throw error;
-    }
-  }
-  
-  // Stop auto-dosing process
-  async stopAutoDosing() {
-    try {
-      console.log('Stopping auto-dosing process');
-      
-      // Set active flag to false
-      autoDosingState.active = false;
-      
-      // Stop any active fertilizer pumps
-      const activePumps = await Actuator.find({ 
-        type: 'fertilizer-pump',
-        status: 'active'
-      });
-      
-      console.log(`Found ${activePumps.length} active fertilizer pumps to stop`);
-      
-      // Create promises array for stopping all pumps in parallel
-      const stopPromises = activePumps.map(pump => 
-        this.updateStatus(pump.id, {
-          status: 'idle',
-          mode: 'manual'
-        }).catch(err => {
-          console.warn(`Failed to stop pump ${pump.id}: ${err.message}`);
-          return null;
-        })
-      );
-      
-      // Wait for all stop operations to complete
-      await Promise.all(stopPromises);
-      
-      // Restore irrigation pump mode
-      try {
-        await this.restoreIrrigationPumpMode();
-      } catch (pumpError) {
-        console.error('Error restoring irrigation pump mode after stopping auto-dosing:', pumpError);
-      }
-      
-      // Deactivate sensor pump
-      try {
-        await this.deactivateSensorPump();
-      } catch (pumpError) {
-        console.error('Error deactivating sensor pump after stopping auto-dosing:', pumpError);
-      }
-      
-      // Clear any auto-dosing broadcasting
-      broadcastFertilizerProgress({
-        isDispensing: false,
-        autoDosingMode: true,
-        stopped: true,
-        message: 'Auto-dosing stopped by user'
-      });
-      
-      return {
-        status: 'stopped',
-        timestamp: new Date().toISOString(),
-        message: 'Auto-dosing process stopped successfully'
-      };
-    } catch (error) {
-      console.error('Error stopping auto-dosing:', error);
-      
-      // Try to restore/deactivate pumps even if there was an error
-      try {
-        await this.restoreIrrigationPumpMode();
-        await this.deactivateSensorPump();
-      } catch (pumpError) {
-        console.warn('Failed to manage pumps after auto-dosing stop error:', pumpError);
-      }
-      
-      throw error;
-    }
-  }
-  
-  // Check EC and adjust if needed - updated with test-pulse logic
-  async checkAndAdjustEC() {
-    try {
-      if (!autoDosingState.active) {
-        console.log('Auto-dosing is not active, aborting EC check');
-        return;
-      }
-      
-      console.log('Checking EC level for auto-dosing adjustment');
-      
-      // Update last check time
-      autoDosingState.lastCheck = Date.now();
-      
-      // Get latest EC reading from sensors (already converted to mS/cm)
-      let latestEC = await this.getLatestECReading();
-      
-      // Store current EC value
-      autoDosingState.currentEC = latestEC;
-      
-      // Calculate EC gap (positive means need to add more fertilizer)
-      const ecGap = autoDosingState.targetEC - latestEC;
-      console.log(`Current EC: ${latestEC} mS/cm, Target EC: ${autoDosingState.targetEC} mS/cm, Gap: ${ecGap.toFixed(2)} mS/cm`);
-      
-      // If EC is already at or above target, no adjustment needed
-      if (ecGap <= 0.2) {
-        console.log('EC is at or near target, no adjustment needed');
-        
-        // Set next check time based on check interval
-        this.scheduleNextECCheck();
-        
-        // Broadcast status update with current values
-        broadcastFertilizerProgress({
-          isDispensing: false,
-          autoDosingMode: true,
-          testPulseComplete: autoDosingState.testPulseActive, // Include if we just completed a test pulse
-          currentEC: autoDosingState.currentEC,
-          targetEC: autoDosingState.targetEC,
-          ecGap: ecGap,
-          progress: (latestEC / autoDosingState.targetEC) * 100,
-          nextCheckTime: autoDosingState.nextCheckTime
-        });
-        
-        // Reset test pulse flag if we're done
-        autoDosingState.testPulseActive = false;
-        autoDosingState.testPulsePhase = null;
-        
-        return;
-      }
-      
-      // If not in test-pulse mode and EC gap is significant, start test-pulse sequence
-      if (!autoDosingState.testPulseActive && ecGap > 0.2) {
-        console.log('EC is below target, starting test-pulse sequence');
-        await this.startTestPulseSequence();
-        return;
-      }
-      
-      // If already in test-pulse mode, advance to next phase
-      if (autoDosingState.testPulseActive) {
-        await this.advanceTestPulsePhase();
-      }
-    } catch (error) {
-      console.error('Error during EC check and adjust:', error);
-      
-      // Schedule next check despite error
-      this.scheduleNextECCheck();
-    }
-  }
-  
-  // Schedule the next EC check
-  scheduleNextECCheck() {
-    // Calculate next check time
-    const now = Date.now();
-    autoDosingState.nextCheckTime = now + (autoDosingState.checkInterval * 1000);
-    console.log(`Next EC check scheduled for: ${new Date(autoDosingState.nextCheckTime).toLocaleTimeString()}`);
-  }
-  
-  // Start the test-pulse dosing sequence
-  async startTestPulseSequence() {
-    try {
-      // Initialize test-pulse state
-      autoDosingState.testPulseActive = true;
-      autoDosingState.testPulsePhase = 'baseline';
-      autoDosingState.baselineEC = autoDosingState.currentEC;
-      autoDosingState.phasesCompleted = [];
-      
-      console.log('Started test-pulse sequence with baseline EC:', autoDosingState.baselineEC);
-      
-      // Broadcast start of test-pulse sequence
-      broadcastFertilizerProgress({
-        isDispensing: false,
-        autoDosingMode: true,
-        testPulseActive: true,
-        testPulsePhase: 'baseline',
-        baselineEC: autoDosingState.baselineEC,
-        currentEC: autoDosingState.currentEC,
-        targetEC: autoDosingState.targetEC,
-        message: 'Measuring baseline EC level'
-      });
-      
-      // Move to test-pulse phase immediately
-      await this.advanceTestPulsePhase();
-    } catch (error) {
-      console.error('Error starting test-pulse sequence:', error);
-      autoDosingState.testPulseActive = false;
-      this.scheduleNextECCheck();
-    }
-  }
-  
-  // Advance to the next phase of the test-pulse sequence
-  async advanceTestPulsePhase() {
-    try {
-      if (!autoDosingState.testPulseActive) {
-        console.log('Test-pulse not active, cannot advance phase');
-        return;
-      }
-      
-      const currentPhase = autoDosingState.testPulsePhase;
-      console.log(`Advancing test-pulse phase from: ${currentPhase}`);
-      
-      // Add current phase to completed phases
-      if (currentPhase && !autoDosingState.phasesCompleted.includes(currentPhase)) {
-        autoDosingState.phasesCompleted.push(currentPhase);
-      }
-      
-      switch (currentPhase) {
-        case 'baseline':
-          // Next step: Deliver test pulse
-          autoDosingState.testPulsePhase = 'test-pulse';
-          await this.executeTestPulsePhase();
-          break;
-          
-        case 'test-pulse':
-          // Next step: Enter mixing phase
-          autoDosingState.testPulsePhase = 'measuring';
-          await this.executeTestPulsePhase();
-          break;
-          
-        case 'measuring':
-          // Next step: Calculate sensitivity
-          autoDosingState.testPulsePhase = 'calculation';
-          await this.executeTestPulsePhase();
-          break;
-          
-        case 'calculation':
-          // Next step: Deliver final dose
-          autoDosingState.testPulsePhase = 'final-dose';
-          await this.executeTestPulsePhase();
-          break;
-          
-        case 'final-dose':
-          // Sequence complete
-          console.log('Test-pulse sequence complete');
-          autoDosingState.testPulseActive = false;
-          autoDosingState.testPulsePhase = null;
-          
-          // Enter final mixing phase
-          autoDosingState.inMixingPhase = true;
-          autoDosingState.mixingEndTime = Date.now() + (autoDosingState.checkInterval * 1000);
-          autoDosingState.mixingTimeRemaining = autoDosingState.checkInterval;
-          autoDosingState.nextCheckTime = autoDosingState.mixingEndTime;
-          
-          // Start mixing countdown
-          this.startMixingCountdown();
-          
-          // Broadcast completion
-          broadcastFertilizerProgress({
-            isDispensing: false,
-            autoDosingMode: true,
-            testPulseActive: false,
-            testPulseComplete: true,
-            mixingState: true,
-            mixingTimeRemaining: autoDosingState.checkInterval,
-            currentEC: autoDosingState.currentEC,
-            targetEC: autoDosingState.targetEC,
-            message: 'Test-pulse sequence complete, waiting for mixing'
-          });
-          break;
-          
-        default:
-          console.log('Unknown test-pulse phase:', currentPhase);
-          // Reset sequence on error
-          autoDosingState.testPulseActive = false;
-          autoDosingState.testPulsePhase = null;
-          this.scheduleNextECCheck();
-      }
-    } catch (error) {
-      console.error('Error advancing test-pulse phase:', error);
-      // Reset on error
-      autoDosingState.testPulseActive = false;
-      autoDosingState.testPulsePhase = null;
-      this.scheduleNextECCheck();
-    }
-  }
-  
-  // Execute the current phase of the test-pulse sequence
-  async executeTestPulsePhase() {
-    try {
-      const phase = autoDosingState.testPulsePhase;
-      console.log(`Executing test-pulse phase: ${phase}`);
-      
-      switch (phase) {
-        case 'test-pulse':
-          // Disable irrigation pump before test pulse dispensing
-          await this.findAndDisableIrrigationPump();
-          
-          // Deliver the test pulse
-          console.log('Delivering test pulse of', autoDosingState.testPulseAmount, 'mL');
-          
-          // Prepare fertilizers with test-pulse amount
-          const testPulseFertilizers = autoDosingState.fertilizers
-            .filter(f => f.id)
-            .map(async fert => {
-              const actuator = await Actuator.findOne({ id: fert.id });
-              if (!actuator) return null;
-              
-              return {
-                id: fert.id,
-                name: actuator.name,
-                amount: autoDosingState.testPulseAmount,
-                nutrientType: actuator.nutrientType || 'Fertilizer',
-                flowRate: actuator.flowRate || 60
-              };
-            });
-          
-          // Resolve promises and filter out nulls
-          const fertilizersToDispense = (await Promise.all(testPulseFertilizers)).filter(f => f !== null);
-          
-          if (fertilizersToDispense.length > 0) {
-            // Broadcast start of test pulse
-            broadcastFertilizerProgress({
-              isDispensing: true,
-              autoDosingMode: true,
-              testPulseActive: true,
-              testPulsePhase: 'test-pulse',
-              message: 'Delivering test pulse'
-            });
-            
-            // Dispense test pulse
-            await this.dispenseFertilizersForAutoDosing(fertilizersToDispense, 'test-pulse');
-            
-            // Now enter the measuring phase by setting up mixing
-            autoDosingState.inMixingPhase = true;
-            autoDosingState.mixingEndTime = Date.now() + (autoDosingState.checkInterval * 1000);
-            autoDosingState.mixingTimeRemaining = autoDosingState.checkInterval;
-            
-            // Start mixing countdown to allow test pulse to mix
-            this.startMixingCountdown('measuring');
-            
-            // Broadcast mixing phase
-            broadcastFertilizerProgress({
-              isDispensing: false,
-              autoDosingMode: true,
-              testPulseActive: true,
-              testPulsePhase: 'measuring',
-              mixingState: true,
-              mixingTimeRemaining: autoDosingState.mixingTimeRemaining,
-              message: 'Mixing test pulse, waiting for EC to stabilize'
-            });
-          } else {
-            console.error('No valid fertilizers found for test pulse');
-            autoDosingState.testPulseActive = false;
-            this.scheduleNextECCheck();
-          }
-          break;
-          
-        case 'measuring':
-          // Measure the EC after test pulse
-          const latestEC = await this.getLatestECReading();
-          autoDosingState.testPulseEC = latestEC;
-          console.log('Measured EC after test pulse:', latestEC);
-          
-          // Broadcast measurement result
-          broadcastFertilizerProgress({
-            isDispensing: false,
-            autoDosingMode: true,
-            testPulseActive: true,
-            testPulsePhase: 'measuring',
-            baselineEC: autoDosingState.baselineEC,
-            testPulseEC: autoDosingState.testPulseEC,
-            message: 'EC measurement after test pulse complete'
-          });
-          
-          // Move directly to calculation phase
-          autoDosingState.testPulsePhase = 'calculation';
-          await this.executeTestPulsePhase();
-          break;
-          
-        case 'calculation':
-          // Calculate EC sensitivity
-          const ecChange = autoDosingState.testPulseEC - autoDosingState.baselineEC;
-          
-          if (ecChange <= 0) {
-            console.warn('No EC change detected after test pulse, using default sensitivity');
-            // Use a conservative default if no change detected
-            autoDosingState.ecSensitivity = 0.02; // 0.02 EC units per mL
-          } else {
-            autoDosingState.ecSensitivity = ecChange / autoDosingState.testPulseAmount;
-          }
-          
-          console.log(`EC Sensitivity calculated: ${autoDosingState.ecSensitivity.toFixed(4)} EC units per mL`);
-          
-          // Calculate remaining dose needed
-          const remainingEcGap = autoDosingState.targetEC - autoDosingState.testPulseEC;
-          
-          if (remainingEcGap <= 0) {
-            console.log('EC target reached after test pulse, no additional dosing needed');
-            autoDosingState.calculatedDose = 0;
-            
-            // Skip final dose phase
-            autoDosingState.testPulseActive = false;
-            autoDosingState.testPulsePhase = null;
-            
-            // Schedule next check
-            this.scheduleNextECCheck();
-            
-            // Broadcast calculation result
-            broadcastFertilizerProgress({
-              isDispensing: false,
-              autoDosingMode: true,
-              testPulseActive: false,
-              testPulseComplete: true,
-              ecSensitivity: autoDosingState.ecSensitivity,
-              currentEC: autoDosingState.testPulseEC,
-              targetEC: autoDosingState.targetEC,
-              message: 'EC target reached after test pulse, no additional dose needed'
-            });
-            
-            return;
-          }
-          
-          // Calculate amount needed to reach target
-          autoDosingState.calculatedDose = Math.ceil(remainingEcGap / autoDosingState.ecSensitivity);
-          
-          // Apply reasonable limits to prevent over-dosing
-          const maxDoseLimit = 30; // Maximum 30mL per dose as safety limit
-          if (autoDosingState.calculatedDose > maxDoseLimit) {
-            console.warn(`Calculated dose (${autoDosingState.calculatedDose}mL) exceeds safety limit, capping at ${maxDoseLimit}mL`);
-            autoDosingState.calculatedDose = maxDoseLimit;
-          }
-          
-          console.log(`Calculated dose needed: ${autoDosingState.calculatedDose}mL`);
-          
-          // Broadcast calculation result
-          broadcastFertilizerProgress({
-            isDispensing: false,
-            autoDosingMode: true,
-            testPulseActive: true,
-            testPulsePhase: 'calculation',
-            ecSensitivity: autoDosingState.ecSensitivity,
-            calculatedDose: autoDosingState.calculatedDose,
-            baselineEC: autoDosingState.baselineEC,
-            testPulseEC: autoDosingState.testPulseEC,
-            targetEC: autoDosingState.targetEC,
-            message: `Calculated ${autoDosingState.calculatedDose}mL needed to reach target EC`
-          });
-          
-          // Move to final dose phase
-          autoDosingState.testPulsePhase = 'final-dose';
-          await this.executeTestPulsePhase();
-          break;
-          
-        case 'final-dose':
-          // No dose needed
-          if (autoDosingState.calculatedDose <= 0) {
-            console.log('No final dose needed');
-            
-            // Mark sequence complete
-            autoDosingState.testPulseActive = false;
-            autoDosingState.testPulsePhase = null;
-            
-            // Schedule next check
-            this.scheduleNextECCheck();
-            
-            return;
-          }
-          
-          // Disable irrigation pump before final dose dispensing
-          await this.findAndDisableIrrigationPump();
-          
-          console.log(`Delivering final dose of ${autoDosingState.calculatedDose}mL`);
-          
-          // Prepare fertilizers with calculated dose
-          const finalDoseFertilizers = autoDosingState.fertilizers
-            .filter(f => f.id)
-            .map(async fert => {
-              const actuator = await Actuator.findOne({ id: fert.id });
-              if (!actuator) return null;
-              
-              return {
-                id: fert.id,
-                name: actuator.name,
-                amount: autoDosingState.calculatedDose,
-                nutrientType: actuator.nutrientType || 'Fertilizer',
-                flowRate: actuator.flowRate || 60
-              };
-            });
-          
-          // Resolve promises and filter out nulls
-          const finalFertilizers = (await Promise.all(finalDoseFertilizers)).filter(f => f !== null);
-          
-          if (finalFertilizers.length > 0) {
-            // Broadcast start of final dose
-            broadcastFertilizerProgress({
-              isDispensing: true,
-              autoDosingMode: true,
-              testPulseActive: true,
-              testPulsePhase: 'final-dose',
-              calculatedDose: autoDosingState.calculatedDose,
-              message: 'Delivering final calculated dose'
-            });
-            
-            // Dispense final dose
-            await this.dispenseFertilizersForAutoDosing(finalFertilizers, 'final-dose');
-            
-            // Mark sequence as completed
-            autoDosingState.testPulsePhase = null;
-            autoDosingState.testPulseActive = false;
-            
-            // Set up final mixing phase
-            autoDosingState.inMixingPhase = true;
-            autoDosingState.mixingEndTime = Date.now() + (autoDosingState.checkInterval * 1000);
-            autoDosingState.mixingTimeRemaining = autoDosingState.checkInterval;
-            autoDosingState.nextCheckTime = autoDosingState.mixingEndTime;
-            
-            // Start mixing countdown
-            this.startMixingCountdown();
-            
-            // Broadcast completion
-            broadcastFertilizerProgress({
-              isDispensing: false,
-              autoDosingMode: true,
-              testPulseActive: false,
-              testPulseComplete: true,
-              mixingState: true,
-              mixingTimeRemaining: autoDosingState.checkInterval,
-              calculatedDose: autoDosingState.calculatedDose,
-              currentEC: autoDosingState.testPulseEC,
-              targetEC: autoDosingState.targetEC,
-              message: 'Final dose complete, waiting for mixing'
-            });
-          } else {
-            console.error('No valid fertilizers found for final dose');
-            autoDosingState.testPulseActive = false;
-            this.scheduleNextECCheck();
-          }
-          break;
-          
-        default:
-          console.warn('Unknown test-pulse phase:', phase);
-          autoDosingState.testPulseActive = false;
-          this.scheduleNextECCheck();
-      }
-    } catch (error) {
-      console.error(`Error executing test-pulse phase ${autoDosingState.testPulsePhase}:`, error);
-      autoDosingState.testPulseActive = false;
-      this.scheduleNextECCheck();
-    }
-  }
-  
-  // Modify mixing countdown to support test-pulse phases
-  startMixingCountdown(nextPhase = null) {
-    // Clear any existing countdown
-    if (autoDosingState.mixingCountdownTimer) {
-      clearInterval(autoDosingState.mixingCountdownTimer);
-    }
-    
-    // Start new countdown timer that updates every second
-    autoDosingState.mixingCountdownTimer = setInterval(() => {
-      if (!autoDosingState.active || 
-         (!autoDosingState.inMixingPhase && !autoDosingState.testPulseActive)) {
-        clearInterval(autoDosingState.mixingCountdownTimer);
-        return;
-      }
-      
-      const now = Date.now();
-      const remaining = Math.max(0, Math.round((autoDosingState.mixingEndTime - now) / 1000));
-      autoDosingState.mixingTimeRemaining = remaining;
-      
-      // Broadcast updated time every 5 seconds
-      if (remaining % 5 === 0 || remaining <= 10) {
-        broadcastFertilizerProgress({
-          isDispensing: false,
-          autoDosingMode: true,
-          mixingState: true,
-          testPulseActive: autoDosingState.testPulseActive,
-          testPulsePhase: autoDosingState.testPulsePhase,
-          mixingTimeRemaining: remaining,
-          currentEC: autoDosingState.currentEC,
-          targetEC: autoDosingState.targetEC
-        });
-      }
-      
-      // When mixing is complete, perform next action
-      if (remaining <= 0) {
-        clearInterval(autoDosingState.mixingCountdownTimer);
-        autoDosingState.inMixingPhase = false;
-        autoDosingState.mixingEndTime = null;
-        
-        if (autoDosingState.testPulseActive && nextPhase) {
-          // If in test-pulse mode, advance to the next specified phase
-          autoDosingState.testPulsePhase = nextPhase;
-          this.executeTestPulsePhase().catch(err => {
-            console.error(`Error during test-pulse phase ${nextPhase}:`, err);
-          });
-        } else if (autoDosingState.testPulseActive) {
-          // If in test-pulse mode but no specific next phase, just advance
-          this.advanceTestPulsePhase().catch(err => {
-            console.error('Error advancing test-pulse phase:', err);
-          });
-        } else {
-          // Regular auto-dosing process - trigger another EC check
-          this.checkAndAdjustEC().catch(err => {
-            console.error('Error during follow-up EC check:', err);
-          });
-        }
-      }
-    }, 1000);
-  }
-  
-  // Modify dispenseFertilizersForAutoDosing to support test-pulse phases
-  async dispenseFertilizersForAutoDosing(fertilizers, phase = null) {
-    try {
-      console.log(`Starting fertilizer dispensing for ${phase || 'auto-dosing'}`);
-      
-      // Update state and broadcast start of dispensing
-      autoDosingState.lastDispensing = Date.now();
-      autoDosingState.recentlyActive = [];
-      
-      // Calculate total steps for progress tracking
-      const totalSteps = fertilizers.length;
-      
-      // Track waiting fertilizer IDs
-      const waitingFertilizerIds = fertilizers.map(f => f.id);
-      
-      // Broadcast initial dispensing state
-      broadcastFertilizerProgress({
-        isDispensing: true,
-        autoDosingMode: true,
-        testPulseActive: autoDosingState.testPulseActive,
-        testPulsePhase: autoDosingState.testPulsePhase,
-        currentStep: 0,
-        totalSteps: totalSteps,
-        dispensingDelay: autoDosingState.dispensingDelay,
-        waitingFertilizerIds,
-        currentEC: autoDosingState.currentEC,
-        targetEC: autoDosingState.targetEC
-      });
-      
-      // Process fertilizers sequentially
-      for (let i = 0; i < fertilizers.length; i++) {
-        // Stop if auto-dosing was deactivated
-        if (!autoDosingState.active) {
-          console.log('Auto-dosing was stopped during dispensing');
-          break;
-        }
-        
-        const fertilizer = fertilizers[i];
-        const currentFertilizerId = fertilizer.id;
-        
-        // Remove this fertilizer from waiting list
-        const remainingWaitingIds = waitingFertilizerIds.filter(id => id !== currentFertilizerId);
-        
-        // Broadcast step update
-        broadcastFertilizerProgress({
-          isDispensing: true,
-          autoDosingMode: true,
-          testPulseActive: autoDosingState.testPulseActive,
-          testPulsePhase: autoDosingState.testPulsePhase,
-          currentStep: i + 1,
-          totalSteps: totalSteps,
-          currentFertilizer: currentFertilizerId,
-          dispensingDelay: autoDosingState.dispensingDelay,
-          waitingFertilizerIds: remainingWaitingIds,
-          currentEC: autoDosingState.currentEC,
-          targetEC: autoDosingState.targetEC
-        });
-        
-        // Get the actuator
-        const actuator = await Actuator.findOne({ id: currentFertilizerId });
-        if (!actuator) {
-          console.error(`Fertilizer pump not found: ${currentFertilizerId}`);
-          continue;
-        }
-        
-        // Track currently active fertilizer
-        autoDosingState.recentlyActive.push({
-          id: actuator.id,
-          name: actuator.name,
-          amount: fertilizer.amount,
-          nutrientType: actuator.nutrientType || 'Fertilizer'
-        });
-        
-        // Calculate dispensing time based on flow rate
-        const flowRate = actuator.flowRate || fertilizer.flowRate || 60; // ml/minute
-        const dispenseTimeSeconds = Math.max(3, (fertilizer.amount / (flowRate / 60))); // Convert ml/min to ml/sec, minimum 3 seconds
-        
-        console.log(`${phase || 'Auto-dosing'}: Dispensing ${fertilizer.amount}mL from ${actuator.name} with flow rate ${flowRate}ml/min (${dispenseTimeSeconds.toFixed(1)}s)`);
-        
-        // Activate the pump
-        await this.updateStatus(actuator.id, {
-          status: 'active',
-          mode: 'manual',
-          duration: dispenseTimeSeconds,
-          remainingTime: dispenseTimeSeconds
-        });
-        
-        // Wait for the dispense to complete, updating progress every second
-        const startTime = Date.now();
-        const endTime = startTime + (dispenseTimeSeconds * 1000);
-        
-        while (Date.now() < endTime && autoDosingState.active) {
-          const elapsed = (Date.now() - startTime) / 1000;
-          const remaining = Math.max(0, dispenseTimeSeconds - elapsed);
-          
-          // Broadcast progress update every second
-          broadcastFertilizerProgress({
-            isDispensing: true,
-            autoDosingMode: true,
-            testPulseActive: autoDosingState.testPulseActive,
-            testPulsePhase: autoDosingState.testPulsePhase,
-            currentStep: i + 1,
-            totalSteps: totalSteps,
-            currentFertilizer: currentFertilizerId,
-            remainingTime: remaining,
-            progress: Math.min(100, (elapsed / dispenseTimeSeconds) * 100),
-            waitingFertilizerIds: remainingWaitingIds,
-            currentEC: autoDosingState.currentEC,
-            targetEC: autoDosingState.targetEC
-          });
-          
-          await new Promise(resolve => setTimeout(resolve, 1000)); // Update every second
-        }
-        
-        // Set back to idle
-        await this.updateStatus(actuator.id, {
-          status: 'idle',
-          mode: 'manual'
-        });
-        
-        // Wait for the specified delay before moving to the next fertilizer
-        if (i < fertilizers.length - 1 && autoDosingState.dispensingDelay && autoDosingState.active) {
-          // Broadcast delay status
-          broadcastFertilizerProgress({
-            isDispensing: true,
-            autoDosingMode: true,
-            testPulseActive: autoDosingState.testPulseActive,
-            testPulsePhase: autoDosingState.testPulsePhase,
-            currentStep: i + 1,
-            totalSteps: totalSteps,
-            inDelay: true,
-            dispensingDelay: autoDosingState.dispensingDelay,
-            remainingTime: autoDosingState.dispensingDelay,
-            waitingFertilizerIds: remainingWaitingIds.slice(i + 1),
-            currentEC: autoDosingState.currentEC,
-            targetEC: autoDosingState.targetEC
-          });
-          
-          // Wait with updates every second
-          for (let d = autoDosingState.dispensingDelay; d > 0 && autoDosingState.active; d--) {
-            broadcastFertilizerProgress({
-              isDispensing: true,
-              autoDosingMode: true,
-              testPulseActive: autoDosingState.testPulseActive,
-              testPulsePhase: autoDosingState.testPulsePhase,
-              currentStep: i + 1,
-              totalSteps: totalSteps,
-              inDelay: true,
-              remainingTime: d,
-              waitingFertilizerIds: remainingWaitingIds.slice(i + 1),
-              currentEC: autoDosingState.currentEC,
-              targetEC: autoDosingState.targetEC
-            });
-            
-            await new Promise(resolve => setTimeout(resolve, 1000));
-          }
-        }
-      }
-      
-      // Broadcast completion of dispensing phase
-      if (autoDosingState.active) {
-        broadcastFertilizerProgress({
-          isDispensing: false,
-          autoDosingMode: true,
-          testPulseActive: autoDosingState.testPulseActive,
-          testPulsePhase: autoDosingState.testPulsePhase,
-          currentStep: fertilizers.length,
-          totalSteps: totalSteps,
-          completed: true,
-          waitingFertilizerIds: [],
-          currentEC: autoDosingState.currentEC,
-          targetEC: autoDosingState.targetEC,
-          message: phase ? `${phase} dispensing complete` : 'Dispensing complete'
-        });
-      }
-      
-      console.log(`${phase || 'Auto-dosing'} dispensing sequence complete`);
-    } catch (error) {
-      console.error(`Error during ${phase || 'auto-dosing'} fertilizer dispensing:`, error);
-      
-      // Reset any active pumps
-      const activePumps = await Actuator.find({ 
-        type: 'fertilizer-pump',
-        status: 'active'
-      });
-      
-      const stopPromises = activePumps.map(pump => 
-        this.updateStatus(pump.id, {
-          status: 'idle',
-          mode: 'manual'
-        }).catch(err => {
-          console.warn(`Failed to stop pump ${pump.id}: ${err.message}`);
-          return null;
-        })
-      );
-      
-      await Promise.all(stopPromises);
-      
-      // Broadcast error
-      broadcastFertilizerProgress({
-        isDispensing: false,
-        autoDosingMode: true,
-        testPulseActive: autoDosingState.testPulseActive,
-        error: error.message,
-        waitingFertilizerIds: []
-      });
-      
-      throw error;
-    }
-  }
-  
-  // Update startAutoDosing to disable irrigation pump before starting
-  async startAutoDosing(config) {
-    try {
-      console.log('Starting auto-dosing with config:', config);
-      
-      // Validate required fields
-      if (!config.targetEC || !config.checkInterval || !config.fertilizers || !config.waterVolume) {
-        throw new Error('Missing required auto-dosing parameters');
-      }
-      
-      // Stop any existing auto-dosing first
-      if (autoDosingState.active) {
-        await this.stopAutoDosing();
-      }
-      
-      // Disable irrigation pump before starting auto-dosing
-      await this.findAndDisableIrrigationPump();
-      
-      // Activate sensor pump for mixing
-      await this.findAndActivateSensorPump();
-      
-      // Convert and validate the targetEC value - ensure it's in mS/cm format
-      let targetEC = parseFloat(config.targetEC);
-      if (isNaN(targetEC)) {
-        targetEC = 2.0; // Default if invalid
-        console.warn(`Invalid targetEC value: ${config.targetEC}, using default: ${targetEC}`);
-      } else if (targetEC > 100) {
-        // If the targetEC is given in μS/cm format, convert to mS/cm
-        targetEC = targetEC / 1000;
-        console.log(`Converting targetEC from μS/cm to mS/cm: ${targetEC}`);
-      }
-      
-      // Initialize auto-dosing state
-      autoDosingState = {
-        active: true,
-        targetEC: targetEC,
-        currentEC: config.currentEC ? this.convertToMSCM(parseFloat(config.currentEC)) : null,
-        waterVolume: parseFloat(config.waterVolume),
-        checkInterval: parseInt(config.checkInterval),
-        dispensingDelay: parseInt(config.dispensingDelay || 5),
-        lastCheck: Date.now(),
-        nextCheckTime: Date.now() + (parseInt(config.checkInterval) * 1000),
-        fertilizers: config.fertilizers,
-        recentlyActive: [], 
-        inMixingPhase: false,
-        mixingEndTime: null,
-        mixingTimeRemaining: null,
-        
-        // Initialize test-pulse parameters
-        testPulseActive: false,
-        testPulsePhase: null,
-        baselineEC: null,
-        testPulseEC: null,
-        testPulseAmount: config.testPulseAmount || 5, // Default 5mL test pulse
-        ecSensitivity: null,
-        calculatedDose: null,
-        phasesCompleted: []
-      };
-      
-      console.log('Auto-dosing initialized with state:', {
-        ...autoDosingState,
-        targetEC: `${autoDosingState.targetEC} mS/cm`,
-        currentEC: autoDosingState.currentEC ? `${autoDosingState.currentEC} mS/cm` : 'Not set yet'
-      });
-      
-      // Perform initial EC check with proper error handling
-      try {
-        await this.checkAndAdjustEC();
-      } catch (checkError) {
-        console.error('Error during initial EC check:', checkError);
-        // Continue anyway - we'll retry on next cycle
-      }
-      
-      return {
-        success: true,
-        message: 'Auto-dosing started successfully with test-pulse method',
-        status: this.getAutoDosingStatus()
-      };
-    } catch (error) {
-      console.error('Error starting auto-dosing:', error);
-      
-      // Try to deactivate sensor pump on error
-      try {
-        await this.deactivateSensorPump();
-      } catch (pumpError) {
-        console.warn('Failed to deactivate sensor pump after auto-dosing start error:', pumpError);
-      }
-      
-      autoDosingState.active = false;
-      throw error;
-    }
-  }
-  
-  // Update getAutoDosingStatus to include test-pulse information
-  getAutoDosingStatus() {
-    return {
-      active: autoDosingState.active,
-      targetEC: autoDosingState.targetEC,
-      currentEC: autoDosingState.currentEC,
-      waterVolume: autoDosingState.waterVolume,
-      checkInterval: autoDosingState.checkInterval,
-      dispensingDelay: autoDosingState.dispensingDelay,
-      lastCheck: autoDosingState.lastCheck,
-      lastDispensing: autoDosingState.lastDispensing,
-      nextCheckTime: autoDosingState.nextCheckTime,
-      recentlyActive: autoDosingState.recentlyActive,
-      inMixingPhase: autoDosingState.inMixingPhase,
-      mixingEndTime: autoDosingState.mixingEndTime,
-      mixingTimeRemaining: autoDosingState.mixingTimeRemaining,
-      
-      // Test-pulse method specific information
-      testPulseActive: autoDosingState.testPulseActive,
-      testPulsePhase: autoDosingState.testPulsePhase,
-      baselineEC: autoDosingState.baselineEC,
-      testPulseEC: autoDosingState.testPulseEC,
-      testPulseAmount: autoDosingState.testPulseAmount,
-      ecSensitivity: autoDosingState.ecSensitivity,
-      calculatedDose: autoDosingState.calculatedDose,
-      phasesCompleted: autoDosingState.phasesCompleted
-    };
-  }
-  
-  // Helper method for consistent EC unit conversion
-  convertToMSCM(value) {
-    if (value === null || value === undefined || isNaN(value)) {
-      return null;
-    }
-    
-    // Convert to a number to ensure proper handling
-    const numericValue = parseFloat(value);
-    
-    // If the value is high (likely in μS/cm), convert to mS/cm
-    if (numericValue > 100) {
-      return numericValue / 1000;
-    }
-    
-    // Otherwise assume it's already in mS/cm
-    return numericValue;
-  }
-  
-  // Get latest EC reading from sensor data (already updated with mS/cm conversion)
-  async getLatestECReading() {
-    try {
-      // In a production system, this would fetch from your sensor database
-      // For now, we'll simulate with the stored value or a default
-      
-      // Check if we have a stored EC value
-      if (autoDosingState.currentEC !== null) {
-        return autoDosingState.currentEC;
-      }
-      
-      // Try to get from database (this will depend on your sensor data model)
-      // Placeholder code - replace with your actual sensor data access method
-      try {
-        const Reading = require('../models/Reading');
-        const latestReading = await Reading.findOne({ 
-          type: 'ec'
-        }).sort({ timestamp: -1 }).limit(1);
-        
-        if (latestReading && latestReading.value !== undefined) {
-          // Convert μS/cm to mS/cm if needed
-          let ecValue = latestReading.value;
-          if (ecValue > 100) { // likely in μS/cm
-            ecValue = ecValue / 1000;
-          }
-          return ecValue;
-        }
-      } catch (dbError) {
-        console.warn('Error fetching EC reading from database:', dbError);
-      }
-      
-      // Default value if we couldn't get a real reading
-      return 1.0; // Default EC assumption
-    } catch (error) {
-      console.error('Error getting latest EC reading:', error);
-      return 1.0; // Default fallback
-    }
-  }
+});
+
 }
 
 module.exports = new ActuatorController();
-

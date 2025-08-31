@@ -14,6 +14,7 @@
          <button 
            class="btn-mode"
            :class="{ active: localState.mode === 'manual' }"
+           :disabled="isManualDisabled"
            @click="setMode('manual')"
          >
            <i class="fas fa-hand-pointer"></i>
@@ -339,15 +340,18 @@
  const remainingTime = ref(0);
  let timer = null;
  
- // Define setMode function
- const setMode = (mode) => {
-   localState.value.mode = mode;
-   if (mode === 'manual') {
-     localState.value.schedule.enabled = false;
-   }
- };
- 
- // Define toggleDay function
+// Define setMode function
+const setMode = (mode) => {
+  // Prevent switching to manual if it should be disabled
+  if (mode === 'manual' && isManualDisabled.value) {
+    return;
+  }
+  
+  localState.value.mode = mode;
+  if (mode === 'manual') {
+    localState.value.schedule.enabled = false;
+  }
+}; // Define toggleDay function
  const toggleDay = (day) => {
    const index = localState.value.schedule.activeDays.indexOf(day);
    if (index === -1) {
@@ -373,7 +377,7 @@
        // For resume from pause, keep existing remainingTime
      }
  
-     const response = await axios.put(`${API_URL}/actuators/${props.actuator.id}/status`, {
+     const response = await axios.patch(`${API_URL}/actuators/${props.actuator.id}/status`, {
        status: newStatus,
        duration: newStatus === 'active' && localState.value.status !== 'paused' ? duration : undefined,
        remainingTime: remainingTime.value // Send current remaining time with status update
@@ -457,7 +461,7 @@
        // When timer reaches zero, update status to idle
        if (remainingTime.value <= 0) {
          try {
-           const response = await axios.put(`${API_URL}/actuators/${props.actuator.id}/status`, {
+           const response = await axios.patch(`${API_URL}/actuators/${props.actuator.id}/status`, {
              status: 'idle'
            });
            
@@ -557,14 +561,18 @@
    return duration.hours > 0 || duration.minutes > 0 || duration.seconds > 0;
  });
  
- const isValidInterval = computed(() => {
-   const { hours, minutes, seconds } = localState.value.schedule.interval;
-   return hours > 0 || minutes > 0 || seconds > 0;
- });
- 
- </script>
- 
- <style scoped>
+const isValidInterval = computed(() => {
+  const { hours, minutes, seconds } = localState.value.schedule.interval;
+  return hours > 0 || minutes > 0 || seconds > 0;
+});
+
+// Computed property to check if manual tab should be disabled
+const isManualDisabled = computed(() => {
+  // Disable manual when in auto mode and schedule is enabled
+  return localState.value.mode === 'auto' && localState.value.schedule.enabled;
+});
+
+</script> <style scoped>
  .actuator-control-modal {
    padding: 1rem;
    background: var(--card-bg);
@@ -591,13 +599,24 @@
    transition: all 0.3s ease;
  }
  
- .btn-mode.active {
-   background: var(--accent-color);
-   color: white;
-   border-color: var(--accent-color);
- }
- 
- .setting-group {
+.btn-mode.active {
+  background: var(--accent-color);
+  color: white;
+  border-color: var(--accent-color);
+}
+
+.btn-mode:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  background: var(--background-color);
+  color: var(--text-muted);
+}
+
+.btn-mode:disabled:hover {
+  background: var(--background-color);
+  color: var(--text-muted);
+  border-color: var(--border-color);
+} .setting-group {
    margin-bottom: 1.5rem;
  }
  

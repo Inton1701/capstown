@@ -11,7 +11,6 @@ const sendTestTempHumData = () => {
         humidity: (50 + Math.random() * 30).toFixed(2)
     };
     
-    console.log('Sending test temperature and humidity data:', testData);
     broadcastTempHumUpdate(testData);
     
     return testData;
@@ -26,7 +25,6 @@ const sendTestActuatorData = () => {
         timestamp: new Date().toISOString()
     };
     
-    console.log('Sending test actuator data:', testData);
     broadcastActuatorUpdate(testData);
     
     return testData;
@@ -37,25 +35,23 @@ const createTestClient = (url = 'ws://localhost:5000/ws') => {
     const ws = new WebSocket(url);
     
     ws.on('open', () => {
-        console.log('Test client connected to WebSocket server');
     });
     
     ws.on('message', (data) => {
         try {
             const parsed = JSON.parse(data);
-            console.log('Test client received message:', parsed);
+
         } catch (err) {
-            console.error('Error parsing message:', err);
-            console.log('Raw message:', data);
+
         }
     });
     
     ws.on('close', () => {
-        console.log('Test client disconnected');
+
     });
     
     ws.on('error', (err) => {
-        console.error('Test client error:', err);
+
     });
     
     return ws;

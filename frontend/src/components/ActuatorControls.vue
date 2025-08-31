@@ -1,106 +1,156 @@
 <template>
-  <div class="col-md-6 mb-4">
+  <div class="col-12 col-md-6 mb-4">
+    <div v-if="showChillerWarning" class="chiller-surge-warning mb-3">
+      <div class="alert alert-warning d-flex align-items-center">
+        <i class="fas fa-exclamation-triangle me-2"></i>
+        <span>{{ chillerWarningMessage }}</span>
+        <button class="btn-close ms-auto" @click="showChillerWarning = false"></button>
+      </div>
+    </div>
+
     <div class="card h-100">
       <div class="card-header d-flex justify-content-between align-items-center">
         <h5 class="mb-0">
-          <i class="fas fa-cogs icon-animate me-1"></i> Actuator Controls
+          <i class="fas fa-cogs me-2"></i> Actuator Controls
         </h5>
         <div class="status-help">
-          <i class="fas fa-circle-question help-icon" 
-             @click="toggleLegendModal"></i>
+          <button class="btn btn-sm btn-outline-secondary" @click="toggleLegendModal" data-bs-toggle="tooltip"
+            title="Status Guide">
+            <i class="fas fa-circle-question"></i>
+          </button>
         </div>
       </div>
-
       <div class="card-body">
         <div class="actuators-grid">
-          <!-- Replace combined fertilizer dispenser card with standard actuator styling -->
           <div class="actuator-card">
             <div class="mode-badge manual">
               <i class="fas fa-hand"></i>
             </div>
-            
+
             <div class="actuator-content clickable" @click="openCombinedFertilizerModal">
               <div class="actuator-header">
                 <span class="status-bullet status-idle"></span>
                 <i class="fas fa-vials actuator-icon" style="color: #4361ee;"></i>
                 <span class="actuator-name">Combined Fertilizer</span>
+                <!-- Combined Fertilizer Status Badge -->
+                <span v-if="autoDosingStatus" class="combined-fertilizer-status ms-2">
+                  <span class="badge" :class="statusBadgeClass">
+                    {{ getStatusText() }}
+                  </span>
+                </span>
               </div>
-              
-              <!-- Remove the timer display with "Mix & Dispense" text -->
             </div>
           </div>
-          
-          <!-- Existing actuators -->
-          <div class="actuator-card" 
-               v-for="actuator in actuators" 
-               :key="actuator.id"
-               :data-actuator-type="actuator.type"
-               :class="{
-                 'rule-controlled': actuator.mode === 'rule',
-                 'dispensing-disabled': (actuator.type === 'fertilizer-pump' && isDispensingFertilizers) || 
-                                     (actuator.type === 'pump' && actuator.name === 'Irrigation Pump' && isDispensingFertilizers)
-               }">
+
+          <div class="actuator-card" v-for="actuator in actuators" :key="actuator.id"
+            :data-actuator-type="actuator.type" :class="{
+              'rule-controlled': actuator.mode === 'rule',
+              'dispensing-disabled': (actuator.type === 'fertilizer-pump' && isDispensingFertilizers) ||
+                (actuator.type === 'pump' && actuator.name === 'Irrigation Pump' && isDispensingFertilizers) ||
+                (actuator.type === 'sensor-pump' && actuator.disabledControls)
+            }">
+
             <div class="mode-badge" :class="getModeClass(actuator)">
-              <i :class="getModeIcon(actuator.mode)"></i>
+              <i :class="getActuatorModeIcon(actuator)"></i>
             </div>
-            
-            <div class="actuator-content" 
-                 @click="handleActuatorClick(actuator)"
-                 :class="{ 
-                   'clickable': isClickable(actuator.id), 
-                   'disabled': actuator.mode === 'rule' || 
-                               (actuator.type === 'fertilizer-pump' && isDispensingFertilizers) || 
-                               (actuator.type === 'pump' && actuator.name === 'Irrigation Pump' && isDispensingFertilizers),
-                   'waiting-fertilizer': actuator.type === 'fertilizer-pump' && isDispensingFertilizers && isWaitingForDispensing(actuator)
-                 }">
+
+            <div class="actuator-content" @click="handleActuatorClick(actuator)" :class="{
+              'clickable': isClickable(actuator.id),
+              'disabled': actuator.mode === 'rule' ||
+                (actuator.type === 'fertilizer-pump' && isDispensingFertilizers) ||
+                (actuator.type === 'pump' && actuator.name === 'Irrigation Pump' && isDispensingFertilizers) ||
+                (actuator.type === 'sensor-pump' && actuator.disabledControls),
+              'waiting-fertilizer': actuator.type === 'fertilizer-pump' && isDispensingFertilizers && isWaitingForDispensing(actuator)
+            }">
               <div class="actuator-header">
                 <span class="status-bullet" :class="getStatusClass(actuator)"></span>
                 <i :class="[actuator.icon, 'actuator-icon']"></i>
                 <span class="actuator-name">
-                  {{ 
-                    actuator.type === 'fertilizer-pump' 
-                      ? `${actuator.nutrientType || 'Fertilizer'} (${actuator.name.slice(-1)})` 
-                      : actuator.name 
+                  {{
+                  actuator.type === 'fertilizer-pump'
+                  ? `${actuator.nutrientType || 'Fertilizer'} (${actuator.name.slice(-1)})`
+                  : actuator.name
                   }}
                 </span>
                 <span v-if="isPumpActive(actuator)" class="status-label">dispensing</span>
-                <span v-else-if="actuator.type === 'fertilizer-pump' && isDispensingFertilizers && isWaitingForDispensing(actuator)" class="status-label waiting">waiting</span>
-                
+                <span
+                  v-else-if="actuator.type === 'fertilizer-pump' && isDispensingFertilizers && isWaitingForDispensing(actuator)"
+                  class="status-label waiting">waiting</span>
+
                 <!-- Add dose amount display for fertilizer pumps -->
-                <span v-if="actuator.type === 'fertilizer-pump' && getActiveFertilizerAmount(actuator.id)" class="dose-amount">
+                <span v-if="actuator.type === 'fertilizer-pump' && getActiveFertilizerAmount(actuator.id)"
+                  class="dose-amount">
                   {{ getActiveFertilizerAmount(actuator.id) }} mL
                 </span>
               </div>
-              
               <!-- Display rule control message when in rule mode -->
               <div v-if="actuator.mode === 'rule'" class="rule-control-message">
-                <i class="fas fa-robot me-1"></i> 
-                {{ actuator.overrideMessage || 'Rule Controlled' }}
+                <div class="rule-info">
+                  <i class="fas fa-robot me-1"></i>
+                  {{ actuator.overrideMessage || 'Rule Controlled' }}
+                </div>
+                <!-- Add Force Stop Button -->
+                <button class="btn btn-sm btn-force-stop" @click.stop="forceStopRule(actuator)"
+                  :disabled="isStoppingRule" title="Force stop rule and disable automation">
+                  <i class="fas" :class="isStoppingRule ? 'fa-spinner fa-spin' : 'fa-stop-circle'"></i>
+                  {{ isStoppingRule ? 'Stopping...' : 'Force Stop' }}
+                </button>
               </div>
-              
+
               <!-- Timer display for manual mode - hide for active AND waiting fertilizer pumps -->
-              <div v-else-if="actuator.mode === 'manual' && !(actuator.type === 'fertilizer-pump' && (isPumpActive(actuator) || (isDispensingFertilizers && isWaitingForDispensing(actuator))))" class="timer-display text-success">
-                <template v-if="!['fertilizer-pump', 'ph-pump','sensor-pump'].includes(actuator.type) && actuator.status === 'active'">
+              <div
+                v-else-if="actuator.mode === 'manual' && actuator.status !== 'idle' && !(actuator.type === 'fertilizer-pump' && (isPumpActive(actuator) || (isDispensingFertilizers && isWaitingForDispensing(actuator))))"
+                class="timer-display text-success">
+                <!-- Show clock icon for non-pump types (chiller, fan) when active, or for all types when paused -->
+                <template
+                  v-if="(actuator.status === 'active' && !['fertilizer-pump', 'ph-pump', 'sensor-pump'].includes(actuator.type)) || actuator.status === 'paused'">
                   <i class="fas fa-clock me-2"></i>
                 </template>
                 {{ formatTime(actuator.remainingTime) }}
               </div>
-              
+
               <!-- Timer display for auto mode with schedule enabled - add condition to hide for waiting fertilizers -->
-              <div v-else-if="actuator.mode === 'auto' && actuator.schedule.enabled && !(actuator.type === 'fertilizer-pump' && (isPumpActive(actuator) || (isDispensingFertilizers && isWaitingForDispensing(actuator))))" class="timer-display">
-                <template v-if="actuator.status === 'active'">
-                  <i class="fas fa-play-circle me-2" style="color: #52b788;"></i>
-                  <span class="timer-label">Running:</span>
-                  <span class="timer-value">{{ formatTime(actuator.remainingTime) }}</span>
-                </template>
-                <template v-else>
-                  <template v-if="isScheduledToday(actuator)">
-                    <i class="fas fa-hourglass-start me-2" style="color: #4361ee;"></i>
-                    <span class="timer-label">Interval:</span>
-                    <span class="timer-value">{{ formatTime(getNextRunCountdown(actuator)) }}</span>
+              <div
+                v-else-if="actuator.mode === 'auto' && actuator.schedule.enabled && !(actuator.type === 'fertilizer-pump' && (isPumpActive(actuator) || (isDispensingFertilizers && isWaitingForDispensing(actuator))))"
+                class="timer-display">
+                <!-- For schedule mode actuators (fan, chiller, irrigation pump), show static time displays -->
+                <template v-if="['fan', 'chiller', 'pump'].includes(actuator.type)">
+                  <template v-if="actuator.status === 'active'">
+                    <div class="schedule-time-display">
+                      <i class="fas fa-play-circle me-2" style="color: #52b788;"></i>
+                      <span class="timer-label">Running Until:</span>
+                      <span class="timer-value">{{ formatScheduleTime(getRunningUntilTime(actuator)) }}</span>
+                    </div>
                   </template>
                   <template v-else>
-                    <span class="timer-label">Not Scheduled Today</span>
+                    <template v-if="isScheduledToday(actuator)">
+                      <div class="schedule-time-display">
+                        <i class="fas fa-clock me-2" style="color: #4361ee;"></i>
+                        <span class="timer-label">Idle Until:</span>
+                        <span class="timer-value">{{ formatScheduleTime(getIdleUntilTime(actuator)) }}</span>
+                      </div>
+                    </template>
+                    <template v-else>
+                      <span class="timer-label">Not Scheduled Today</span>
+                    </template>
+                  </template>
+                </template>
+                <!-- For other actuators (fertilizer pumps, etc.), keep the original countdown -->
+                <template v-else>
+                  <template v-if="actuator.status === 'active'">
+                    <i class="fas fa-play-circle me-2" style="color: #52b788;"></i>
+                    <span class="timer-label">Running:</span>
+                    <span class="timer-value">{{ formatTime(actuator.remainingTime) }}</span>
+                  </template>
+                  <template v-else>
+                    <template v-if="isScheduledToday(actuator)">
+                      <i class="fas fa-hourglass-start me-2" style="color: #4361ee;"></i>
+                      <span class="timer-label">Interval:</span>
+                      <span class="timer-value">{{ formatTime(getNextRunCountdown(actuator)) }}</span>
+                    </template>
+                    <template v-else>
+                      <span class="timer-label">Not Scheduled Today</span>
+                    </template>
                   </template>
                 </template>
               </div>
@@ -109,7 +159,6 @@
         </div>
       </div>
     </div>
-  </div>
 
   <!-- Status Legend Modal -->
   <div class="legend-modal" v-if="showLegendModal">
@@ -121,31 +170,38 @@
       <div class="legend-modal-body">
         <div class="status-legend">
           <div class="legend-item">
-            <span class="legend-dot status-active"></span> 
+            <span class="legend-dot status-active"></span>
             <div>
-              <strong>Active:</strong> 
+              <strong>Active:</strong>
               <div class="legend-description">Device is currently running</div>
             </div>
           </div>
           <div class="legend-item">
-            <span class="legend-dot status-paused"></span> 
+            <span class="legend-dot status-paused"></span>
             <div>
-              <strong>Paused:</strong> 
+              <strong>Paused:</strong>
               <div class="legend-description">Operation temporarily suspended</div>
             </div>
           </div>
           <div class="legend-item">
-            <span class="legend-dot status-idle"></span> 
+            <span class="legend-dot status-idle"></span>
             <div>
-              <strong>Idle:</strong> 
+              <strong>Idle:</strong>
               <div class="legend-description">Device is enabled but not running</div>
             </div>
           </div>
           <div class="legend-item">
-            <span class="legend-dot status-disabled"></span> 
+            <span class="legend-dot status-disabled"></span>
             <div>
-              <strong>Disabled:</strong> 
+              <strong>Disabled:</strong>
               <div class="legend-description">Device is turned off</div>
+            </div>
+          </div>
+          <div class="legend-item">
+            <span class="legend-dot surge-protection-active"></span>
+            <div>
+              <strong>Surge Protection:</strong>
+              <div class="legend-description">Chiller cooling down to prevent damage</div>
             </div>
           </div>
         </div>
@@ -153,486 +209,20 @@
     </div>
   </div>
 
-  <!-- Add Combined Fertilizer Modal -->
-  <div class="modal fade" id="combinedFertilizerModal" data-bs-backdrop="static" tabindex="-1">
-    <div class="modal-dialog modal-lg">
-      <div class="modal-content">
-        <div class="modal-header">
-          <h5 class="modal-title">Combined Fertilizer Dispensing</h5>
-          <button type="button" class="btn-close" @click="closeCombinedFertilizerModal"></button>
-        </div>
-        <div class="modal-body">
-          <!-- Mode selector tabs -->
-          <ul class="nav nav-tabs mb-3">
-            <li class="nav-item">
-              <button 
-                class="nav-link" 
-                :class="{ active: fertilizerMode === 'manual' }"
-                @click="fertilizerMode = 'manual'"
-              >
-                <i class="fas fa-sliders-h me-2"></i>Manual Mode
-              </button>
-            </li>
-            <li class="nav-item">
-              <button 
-                class="nav-link" 
-                :class="{ active: fertilizerMode === 'auto' }"
-                @click="fertilizerMode = 'auto'"
-              >
-                <i class="fas fa-magic me-2"></i>Auto Mode
-              </button>
-            </li>
-          </ul>
-          
-          <!-- Add Dispensing Progress Display -->
-          <div v-if="isDispensingFertilizers" class="dispensing-progress mb-3">
-            <div class="progress" style="height: 10px;">
-              <div class="progress-bar bg-success progress-bar-striped progress-bar-animated" 
-                   :style="{width: `${(currentDispensingStep / totalDispensingSteps) * 100}%`}"></div>
-            </div>
-            <div class="d-flex justify-content-between mt-2">
-              <div>
-                <i class="fas fa-vials me-1"></i>
-                <span>Dispensing fertilizer {{ currentDispensingStep }} of {{ totalDispensingSteps }}</span>
-              </div>
-              <!-- Restore the countdown timer display for the modal -->
-              <div v-if="dispensingTimerId" class="countdown-timer">
-                <i class="fas fa-clock me-1"></i>
-                <span>Next in: {{ formatDispensingTimer() }}</span>
-              </div>
-            </div>
-            <!-- Add Emergency Controls -->
-            <div class="emergency-controls mt-2">
-              <div class="alert alert-info">
-                <div class="d-flex justify-content-between align-items-center">
-                  <div>
-                    <i class="fas fa-info-circle me-2"></i>
-                    <span>Dispensing in progress...</span>
-                  </div>
-                  <div class="emergency-buttons">
-                    <button 
-                      class="btn btn-sm btn-danger" 
-                      @click="emergencyStopDispensing"
-                    >
-                      <i class="fas fa-stop-circle"></i>
-                      Emergency Stop
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-          
-          <!-- Add Auto-Dosing Status Display -->
-          <div v-if="fertilizerMode === 'auto' && autoDosingActive" class="auto-dosing-status mb-3">
-            <h6 class="status-title">
-              <i class="fas fa-robot me-2"></i>Auto-Dosing Status
-            </h6>
-            
-            <div class="progress" style="height: 10px;">
-              <div class="progress-bar bg-info progress-bar-striped progress-bar-animated" 
-                   :style="{width: `${autoDosingProgress}%`}"></div>
-            </div>
-            
-            <div class="d-flex justify-content-between mt-2">
-              <div>
-                <i class="fas fa-tachometer-alt me-1"></i>
-                <span>Current EC: {{ formattedEC }}</span>
-                <span class="mx-2">→</span>
-                <span>Target: {{ targetEC }} mS/cm</span>
-                <span v-if="ecGap !== null" class="ms-2" :class="{
-                  'text-danger': ecGap > 0.2,
-                  'text-success': Math.abs(ecGap) <= 0.2,
-                  'text-warning': ecGap < -0.2
-                }">
-                  ({{ ecGap > 0 ? '+' : '' }}{{ ecGap.toFixed(2) }})
-                </span>
-              </div>
-              <div v-if="autoDosingStatus" class="status-indicator">
-                <span class="status-badge" :class="autoDosingStatusClass">
-                  {{ autoDosingStatusText }}
-                </span>
-              </div>
-            </div>
-            
-            <!-- EC Check Countdown -->
-            <div v-if="autoDosingStatus === 'waiting'" class="auto-status-details mt-2">
-              <div class="alert alert-info py-2">
-                <div class="d-flex justify-content-between align-items-center">
-                  <div>
-                    <i class="fas fa-hourglass-half me-2"></i>
-                    <span>{{ 
-                      ecGap && ecGap > 0.2 ? 
-                      'Checking EC again in: ' : 
-                      'Monitoring EC levels: ' 
-                    }}</span>
-                    <span>{{ formatTime(nextCheckCountdown) }}</span>
-                  </div>
-                  <div v-if="ecGap !== null" class="gap-display">
-                    <span :class="{
-                      'text-danger': ecGap > 0.2,
-                      'text-success': Math.abs(ecGap) <= 0.2
-                    }">
-                      {{ ecGap > 0.2 ? 'Still below target' : 'Target reached' }}
-                    </span>
-                  </div>
-                </div>
-              </div>
-            </div>
-            
-            <!-- Dispensing Status -->
-            <div v-else-if="autoDosingStatus === 'dispensing'" class="auto-status-details mt-2">
-              <div class="alert alert-success py-2">
-                <div class="d-flex justify-content-between align-items-center">
-                  <div>
-                    <i class="fas fa-fill-drip me-2"></i>
-                    <span>Dispensing fertilizer {{ currentAutoStep }} of {{ totalAutoSteps }}</span>
-                  </div>
-                </div>
-              </div>
-            </div>
-            
-            <!-- Delay Status -->
-            <div v-else-if="autoDosingStatus === 'delay'" class="auto-status-details mt-2">
-              <div class="alert alert-warning py-2">
-                <div class="d-flex justify-content-between align-items-center">
-                  <div>
-                    <i class="fas fa-clock me-2"></i>
-                    <span>Waiting between dispensing: {{ formatTime(delayCountdown) }}</span>
-                  </div>
-                </div>
-              </div>
-            </div>
+  <!-- Combined Fertilizer Modal -->
+  <CombinedFertilizerModal ref="combinedFertilizerModalRef" :fertilizerPumps="fertilizerPumps"
+    :isDispensingFertilizers="isDispensingFertilizers" :autoDosingActive="autoDosingActive"
+    :currentDispensingStep="currentDispensingStep" :totalDispensingSteps="totalDispensingSteps"
+    :dispensingTimerId="dispensingTimerId" :autoDosingStatus="autoDosingStatus" :autoDosingProgress="autoDosingProgress"
+    :targetEC="targetEC" :currentEC="currentEC" :currentWaterLevel="currentWaterLevel"
+    :nextCheckCountdown="nextCheckCountdown" :delayCountdown="delayCountdown" :mixingCountdown="mixingCountdown"
+    :currentAutoStep="currentAutoStep" :totalAutoSteps="totalAutoSteps" @close-modal="closeCombinedFertilizerModal"
+    @start-dispensing="startFertilizerDispensing" @emergency-stop="emergencyStopDispensing"
+    @stop-auto-dosing="stopAutoDosing" />
 
-            
-            
-            <!-- Add Mixing Status display with more detailed timing -->
-            <div v-if="autoDosingStatus === 'mixing'" class="auto-status-details mt-2">
-              <div class="alert alert-primary py-2">
-                <div class="d-flex justify-content-between align-items-center">
-                  <div>
-                    <i class="fas fa-blender me-2"></i>
-                    <span>Mixing nutrients: {{ formatTime(mixingCountdown) }}</span>
-                  </div>
-                  <div v-if="ecGap !== null" class="gap-display">
-                    <span :class="{
-                      'text-danger': ecGap > 0.2,
-                      'text-success': Math.abs(ecGap) <= 0.2
-                    }">
-                      <i class="fas fa-arrows-alt-v me-1"></i>
-                      {{ ecGap > 0 ? '+' : '' }}{{ ecGap.toFixed(2) }} mS/cm
-                    </span>
-                  </div>
-                </div>
-              </div>
-            </div>
-            
-            <!-- Add Emergency Stop Button -->
-            <div class="emergency-controls mt-2">
-              <button 
-                class="btn btn-sm btn-danger" 
-                @click="stopAutoDosing"
-              >
-                <i class="fas fa-stop-circle me-1"></i>
-                Stop Auto-Dosing
-              </button>
-            </div>
-          </div>
-          
-          <!-- Manual Mode Content -->
-          <div v-if="fertilizerMode === 'manual'">
-            <!-- Dispensing delay option with hours, minutes, and seconds -->
-            <div class="form-group mb-3">
-              <label class="form-label">Dispensing Delay</label>
-              <div class="row g-2">
-                <div class="col">
-                  <div class="input-group input-group-sm">
-                    <input 
-                      type="number" 
-                      class="form-control" 
-                      v-model.number="dispensingDelayHours"
-                      min="0"
-                      max="23"
-                    >
-                    <span class="input-group-text">hr</span>
-                  </div>
-                </div>
-                <div class="col">
-                  <div class="input-group input-group-sm">
-                    <input 
-                      type="number" 
-                      class="form-control" 
-                      v-model.number="dispensingDelayMinutes"
-                      min="0"
-                      max="59"
-                    >
-                    <span class="input-group-text">min</span>
-                  </div>
-                </div>
-                <div class="col">
-                  <div class="input-group input-group-sm">
-                    <input 
-                      type="number" 
-                      class="form-control" 
-                      v-model.number="dispensingDelaySeconds"
-                      min="0"
-                      max="59"
-                    >
-                    <span class="input-group-text">sec</span>
-                  </div>
-                </div>
-              </div>
-              <small class="form-text text-muted">
-                Delay between each fertilizer to avoid power surges
-              </small>
-            </div>
-            <h6 class="fertilizer-section-title">
-              <i class="fas fa-flask me-2"></i>
-              Fertilizer Selection
-            </h6>
-            <!-- Fertilizer selection grid with enhanced styling -->
-            <div class="fertilizer-grid">
-              <div v-for="pump in fertilizerPumps" :key="pump.id" 
-                   class="fertilizer-item" 
-                   :class="{'selected': pump.selected}">
-                <div class="fertilizer-header" @click="pump.selected = !pump.selected">
-                  <div class="fertilizer-icon">
-                    <i class="fas fa-vial"></i>
-                  </div>
-                  <div class="fertilizer-type">
-                    {{ pump.nutrientType || `Fertilizer ${pump.name.slice(-1)}` }}
-                  </div>
-                  <div class="fertilizer-toggle">
-                    <div class="toggle-switch">
-                      <input 
-                        type="checkbox" 
-                        :id="`pump-${pump.id}`" 
-                        v-model="pump.selected"
-                      >
-                      <span class="toggle-slider"></span>
-                    </div>
-                  </div>
-                </div>
-                <div v-if="pump.selected" class="fertilizer-details">
-                  <!-- Original amount control transformed into calculated amount -->
-                  <div class="dose-control mb-3">
-                    <label>Total Amount to Dispense (mL)</label>
-                    <div class="dose-input-group">
-                      <button class="dose-btn minus" @click="decrementDose(pump)">-</button>
-                      <input 
-                        type="number" 
-                        class="dose-input" 
-                        v-model.number="pump.amount"
-                        min="1"
-                        max="100"
-                        step="1"
-                      >
-                      <button class="dose-btn plus" @click="incrementDose(pump)">+</button>
-                    </div>
-           
-                  </div>
-            
-                  <div class="sequence-number">
-                    <span class="sequence-badge">{{ getDispenseSequence(pump) }}</span>
-                  </div>
-                </div>
-              </div>
-            </div>
-            <div v-if="selectedFertilizerCount > 1" class="dispensing-order mt-3">
-              <i class="fas fa-info-circle me-1"></i>
-              Fertilizers will be dispensed in the order shown above ({{ formatDelayDisplay() }} delay between each)
-            </div>
-          </div>
-          <!-- Auto Mode Content -->
-          <div v-else>
-            <div class="row g-3 mb-3">
-              <!-- Water level information - moved to top -->
-              <div class="col-md-6">
-                <div class="form-group">
-                  <label class="form-label">Current System Water Level</label>
-                  <div class="water-level-display">
-                    <i class="fas fa-water me-2"></i>
-                    <span class="water-volume">{{ formatVolume(actualWaterVolume) }}</span>
-                  </div>
-                  <small class="form-text text-muted">
-                    Estimated volume based on sensor readings
-                  </small>
-                </div>
-              </div>
-              <!-- Current EC display for Auto mode - moved to top -->
-              <div class="col-md-6">
-                <div class="form-group">
-                  <label class="form-label">Current EC Level</label>
-                  <div class="ec-level-display">
-                    <i class="fas fa-tachometer-alt me-2"></i>
-                    <span class="ec-value">{{ formattedEC }}</span>
-                </div>
-                  <small class="form-text text-muted">
-                    Based on latest sensor readings
-                  </small>
-                </div>
-              </div>
-            </div>
-           
-            <div class="row g-3">
-              <!-- Checking Interval -->
-              <div class="col-md-6 mb-3">
-                <label class="form-label">Mixing Time</label>
-                <div class="input-group input-group-sm">
-                  <input 
-                    type="number" 
-                    class="form-control" 
-                    v-model.number="autoCheckIntervalMinutes"
-                    min="1"
-                    max="60"
-                    step="1"
-                  >
-                  <span class="input-group-text">minutes</span>
-                </div>
-                <small class="form-text text-muted">
-                  Time to allow fertilizers to mix before next EC check
-                </small>
-              </div>
-              <!-- Target EC setting - now added to row -->
-              <div class="col-md-6 mb-3">
-                <label class="form-label">Target EC Adjustment</label>
-                <div class="input-group">
-                  <input 
-                    type="number" 
-                    class="form-control" 
-                    v-model.number="targetEC"
-                    min="0.1"
-                    max="5.0"
-                    step="0.1"
-                  >
-                  <span class="input-group-text">mS/cm</span>
-                </div>
-                <small class="form-text text-muted">
-                  System will maintain EC within ±0.2 of this value
-                </small>
-              </div>
-              <!-- Sequential dispensing delay -->
-              <div class="col-md-12 mb-3">
-                <label class="form-label">Sequential Dispensing Delay</label>
-                <div class="row g-2">
-                  <div class="col">
-                    <div class="input-group input-group-sm">
-                      <input 
-                        type="number" 
-                        class="form-control" 
-                        v-model.number="autoDispensingDelayHours"
-                        min="0"
-                        max="23"
-                      >
-                      <span class="input-group-text">hr</span>
-                    </div>
-                  </div>
-                  <div class="col">
-                    <div class="input-group input-group-sm">
-                      <input 
-                        type="number" 
-                        class="form-control" 
-                        v-model.number="autoDispensingDelayMinutes"
-                        min="0"
-                        max="59"
-                      >
-                      <span class="input-group-text">min</span>
-                    </div>
-                  </div>
-                  <div class="col">
-                    <div class="input-group input-group-sm">
-                      <input 
-                        type="number" 
-                        class="form-control" 
-                        v-model.number="autoDispensingDelaySeconds"
-                        min="0"
-                        max="59"
-                      >
-                      <span class="input-group-text">sec</span>
-                    </div>
-                  </div>
-                </div>
-                <small class="form-text text-muted">
-                  Delay between dispensing multiple fertilizers
-                </small>
-              </div>
-            </div>
-            <!-- Auto dosing preferences -->
-            <div class="fertilizer-priority mt-3">
-              <h6 class="fertilizer-section-title">
-                <i class="fas fa-flask me-2"></i>
-                Fertilizer Selection & Ratio
-              </h6>
-              <!-- New fertilizer grid with individual ratios -->
-              <div class="fertilizer-grid auto-grid">
-                <div v-for="pump in fertilizerPumps" :key="pump.id" 
-                     class="fertilizer-item" 
-                     :class="{'selected': pump.selectedAuto}">
-                  <div class="fertilizer-header" @click="pump.selectedAuto = !pump.selectedAuto">
-                    <div class="fertilizer-icon">
-                      <i class="fas fa-vial"></i>
-                    </div>
-                    <div class="fertilizer-type">
-                      {{ pump.nutrientType || `Fertilizer ${pump.name.slice(-1)}` }}
-                    </div>
-                    <div class="fertilizer-toggle">
-                      <div class="toggle-switch">
-                        <input 
-                          type="checkbox" 
-                          :id="`auto-${pump.id}`" 
-                          v-model="pump.selectedAuto"
-                        >
-                        <span class="toggle-slider"></span>
-                      </div>
-                    </div>
-                  </div>
-                  <!-- Add ratio controls for each fertilizer when selected -->
-                  <div v-if="pump.selectedAuto" class="fertilizer-details">
-                    <div class="auto-dose-info">
-                      <i class="fas fa-robot me-2"></i>
-                      <span>Amount will be calculated automatically based on EC levels</span>
-                      <div class="estimated-time">
-                        <i class="fas fa-clock me-2"></i>
-                        <span>Estimated Time: {{ calculateAutoDispenseTime(pump) }}</span>
-                      </div>
-                      <div class="flow-rate-info mt-2">
-                        <i class="fas fa-tachometer-alt me-2"></i>
-                        <span>Flow Rate: {{ Number(pump.flowRate).toFixed(1) }} mL/min</span>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              </div>
-              <small class="form-text text-muted mt-2">
-                Selected fertilizers will be dispensed in order when EC needs adjustment
-              </small>
-            </div>
-          </div>
-          <p>Dispensing Delay: {{ formatDelayDisplay() }}</p>
-          <div class="d-flex justify-content-end mt-3">
-            <button 
-              class="btn btn-light me-2" 
-              @click="closeCombinedFertilizerModal"
-              :disabled="isDispensingFertilizers"
-            >
-              Cancel
-                  </button>
-            <button 
-              class="btn btn-primary" 
-              :disabled="!isFormValid || isDispensingFertilizers"
-              @click="startFertilizerDispensing"
-            >
-              <i class="fas fa-flask me-2"></i>
-              <span v-if="isDispensingFertilizers">
-                <i class="fas fa-spinner fa-spin me-2"></i>
-                Processing...
-              </span>
-              <span v-else>{{ fertilizerMode === 'manual' ? 'Start Dispensing' : 'Start Auto-Dosing' }}</span>
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
+  <!-- Surge Protection Modal -->
+  <SurgeProtectionModal ref="surgeProtectionModalRef" @bypass-confirmed="handleSurgeProtectionBypass"
+    @modal-closed="handleSurgeProtectionModalClosed" />
   </div>
 </template>
 
@@ -640,27 +230,21 @@
 import { ref, onMounted, inject, computed, onUnmounted, watch } from 'vue'
 import { Modal } from 'bootstrap'
 import axios from 'axios'
+import CombinedFertilizerModal from './modals/CombinedFertilizerModal.vue'
+import SurgeProtectionModal from './modals/SurgeProtectionModal.vue'
+import { addSensorUpdateListener, removeSensorUpdateListener } from '../services/websocket'
 
-// Use environment variable for API URL with localhost fallback
-const API_URL = process.env.VUE_APP_API_URL || 'http://localhost:3000'
+const API_URL = process.env.VUE_APP_API_URL || 'http://localhost:5000'
 
-// Define pin constants (if needed)
-const PIN_DEFINITIONS = {
-  CHILLER_PIN: 16,
-  FAN_PIN: 4,
-  IRRIGATION_PUMP: 5,
-  SENSOR_PUMP: 18,
-  FERTILIZER_PUMP_A: 19,
-  FERTILIZER_PUMP_B: 21,
-  FERTILIZER_PUMP_C: 22,
-  PH_UP_PUMP: 23,
-  PH_DOWN_PUMP: 25
-}
+// Component refs
+const combinedFertilizerModalRef = ref(null)
+const surgeProtectionModalRef = ref(null)
 
+// Data
 const actuators = ref([])
 let countdownInterval
 
-// Helper: Returns an icon class based on actuator type.
+// Icon mapping helper
 const getActuatorIcon = (type, direction) => {
   const iconMap = {
     'chiller': 'fas fa-snowflake',
@@ -670,735 +254,469 @@ const getActuatorIcon = (type, direction) => {
     'fertilizer-pump': 'fas fa-flask',
     'ph-pump': direction === 'up' ? 'fas fa-arrow-up' : 'fas fa-arrow-down'
   }
-  return iconMap[type] || 'fas fa-cog';
+  return iconMap[type] || 'fas fa-cog'
 }
 
-// Inject modal functions
+const getActuatorModeIcon = (actuator) => {
+  if (actuator.type === 'chiller' && getChillerSurgeStatus(actuator)?.active) {
+    return 'fas fa-shield-alt'
+  }
+  return getModeIcon(actuator.mode)
+}
+
+// Injected modal functions
 const openSensorPumpModal = inject('openSensorPumpModal')
 const openActuatorModal = inject('openActuatorModal')
 const openPhPumpModal = inject('openPhPumpModal')
 const openFertilizerPumpModal = inject('openFertilizerPumpModal')
 
-const isClickable = (id) => {
-  const actuator = actuators.value.find(a => a.id === id);
-  // Don't allow clicking if dispensing is in progress and this is a fertilizer pump or irrigation pump
-  if (isDispensingFertilizers.value && actuator && 
-      (actuator.type === 'fertilizer-pump' || 
-       (actuator.type === 'pump' && actuator.name === 'Irrigation Pump'))) {
-    return false;
+// State
+const showChillerWarning = ref(false)
+const chillerWarningMessage = ref('')
+const isStoppingRule = ref(false)
+const showLegendModal = ref(false)
+
+// Fertilizer state
+const fertilizerPumps = ref([])
+const isDispensingFertilizers = ref(false)
+const currentDispensingStep = ref(0)
+const totalDispensingSteps = ref(0)
+const dispensingTimerId = ref(null)
+const currentWaterLevel = ref(0) // Water level percentage - no fallback value
+const targetEC = ref(1.5) // Set default like old implementation
+const currentEC = ref(null)
+const autoDosingActive = ref(false)
+const autoDosingStatus = ref(null)
+const autoDosingProgress = ref(0)
+const waitingFertilizerIds = ref([])
+const activeFertilizerAmounts = ref({})
+const activePhPumpAmounts = ref({})
+
+// Timer state
+const dispensingCountdown = ref(0)
+const nextCheckCountdown = ref(0)
+const delayCountdown = ref(0)
+const mixingCountdown = ref(0)
+const nextCheckTimerId = ref(null)
+const mixingTimerId = ref(null)
+const currentAutoStep = ref(0)
+const totalAutoSteps = ref(0)
+const autoStatusRefreshInterval = ref(null)
+const dispensingInitiator = ref(false)
+
+// Computed properties
+const formattedEC = computed(() => {
+  if (currentEC.value === null || currentEC.value === undefined) return 'N/A'
+  let ecValue = Number(currentEC.value)
+  if (ecValue > 100) ecValue = ecValue / 1000
+  return ecValue.toFixed(2) + ' mS/cm'
+})
+
+const ecGap = computed(() => {
+  if (currentEC.value === null || targetEC.value === null) return null
+  let current = Number(currentEC.value)
+  const target = Number(targetEC.value)
+  if (current > 100) current = current / 1000
+  return target - current
+})
+
+// WebSocket sensor update handler (similar to SensorReadings.vue)
+const handleSensorUpdate = (data) => {
+  // Reduced logging - only log on errors or important updates
+  
+  let readings;
+  
+  // Handle different data formats
+  if (data.readings) {
+    readings = data.readings;
+  } else if (data.airTemp || data.humidity) {
+    readings = data;
+  } else {
+    return;
   }
-  return actuator && ['pump', 'fertilizer-pump', 'ph-pump', 'sensor-pump', 'fan', 'chiller'].includes(actuator.type);
+  
+  // Handle EC updates
+  if (readings.ec && readings.ec.value !== undefined) {
+    let ecValue = parseFloat(readings.ec.value);
+    if (ecValue > 100) {
+      ecValue = ecValue / 1000;
+    }
+    const previousValue = currentEC.value;
+    currentEC.value = ecValue;
+    // Only log significant changes
+    if (!previousValue || Math.abs(ecValue - previousValue) > 0.1) {
+
+    }
+  }
+  
+  // Handle water level updates
+  if (readings.waterLevel) {
+    const waterLevel = readings.waterLevel;
+    
+    if (waterLevel.percentage !== undefined) {
+      const previousLevel = currentWaterLevel.value;
+      currentWaterLevel.value = parseFloat(waterLevel.percentage);
+      // Only log significant level changes
+      if (!previousLevel || Math.abs(currentWaterLevel.value - previousLevel) > 1) {
+
+      }
+    }
+  }
 };
 
-const handleActuatorClick = (actuator) => {
-  // Don't allow clicking on rule-controlled actuators
+// Check if actuator is clickable
+const isClickable = (id) => {
+  const actuator = actuators.value.find(a => a.id === id)
+  
+  // Check if fertilizer dispensing is active (either from frontend state OR persistent database flags)
+  const fertilizerDispensingActive = isDispensingFertilizers.value || 
+    actuators.value.some(a => a.manualDispensingActive || a.partOfCombinedDispensing)
+  
+  if (fertilizerDispensingActive && actuator &&
+    (actuator.type === 'fertilizer-pump' ||
+      (actuator.type === 'pump' && actuator.name === 'Irrigation Pump'))) {
+    return false
+  }
+  if (actuator && actuator.type === 'sensor-pump' && actuator.disabledControls) {
+    return false
+  }
+  return actuator && ['pump', 'fertilizer-pump', 'ph-pump', 'sensor-pump', 'fan', 'chiller'].includes(actuator.type)
+}
+
+// Chiller surge protection removed
+const checkChillerSurgeProtection = async (actuatorId) => {
+  // Always allow chiller activation now
+  return { canStart: true, remainingDelay: 0 }
+}
+
+// Handle chiller activation with surge check - only for actual activation, not modal opening
+const handleChillerActivation = async (actuator, isActualStart = false) => {
+  if (actuator.type !== 'chiller') {
+    return true
+  }
+
+  // Only check surge protection when actually starting the chiller, not when opening modal
+  if (isActualStart) {
+    try {
+      const surgeCheck = await checkChillerSurgeProtection(actuator.id)
+
+      if (!surgeCheck.canStart) {
+        chillerWarningMessage.value = surgeCheck.message
+        showChillerWarning.value = true
+
+        setTimeout(() => {
+          showChillerWarning.value = false
+        }, 5000)
+
+        return false
+      }
+
+      return true
+    } catch (error) {
+      console.warn('Surge protection check failed, allowing activation:', error)
+      return true
+    }
+  }
+
+  // For modal opening, always allow
+  return true
+}
+
+// Main actuator click handler
+const handleActuatorClick = async (actuator) => {
   if (actuator.mode === 'rule') {
-    console.log(`Actuator ${actuator.name} is under rule control - manual interaction disabled`);
-    return;
+    return
   }
 
   if (!isClickable(actuator.id)) return
 
-  switch(actuator.type) {
+  // SIMPLIFIED: Always allow modal access for chillers
+  // Surge protection will be checked when actually starting, not when opening modal
+  
+  // Open appropriate modal based on actuator type
+  switch (actuator.type) {
+    case 'chiller':
+      openActuatorModal(actuator, handleActuatorUpdate)
+      break
     case 'ph-pump':
-      openPhPumpModal(actuator)
+      openPhPumpModal(actuator, handleActuatorUpdate)
       break
     case 'fertilizer-pump':
-      openFertilizerPumpModal(actuator)
+      openFertilizerPumpModal(actuator, handleActuatorUpdate)
       break
     case 'sensor-pump':
-      openSensorPumpModal(actuator)
+      openSensorPumpModal(actuator, handleActuatorUpdate)
       break
     default:
-      openActuatorModal(actuator)
+      openActuatorModal(actuator, handleActuatorUpdate)
   }
 }
 
-// WebSocket setup with localhost fallback
-const WS_URL = process.env.VUE_APP_WS_URL || 'ws://localhost:5000';
 
-const ws = ref(null);
-let reconnectAttempts = 0;
-const MAX_RECONNECT_ATTEMPTS = 5;
+const statusBadgeClass = computed(() => {
+  // Use the same status logic as the modal
+  const status = autoDosingStatus.value
+  
+  if (mixingCountdown.value > 0) {
+    return 'bg-primary'
+  }
+  
+  switch (status) {
+    case 'dispensing':
+      return 'bg-success'
+    case 'mixing':
+      return 'bg-primary'
+    case 'waiting':
+      return 'bg-warning text-dark'
+    case 'delay':
+      return 'bg-warning text-dark'
+    case 'checking':
+      return 'bg-info'
+    case 'complete':
+      return 'bg-success'
+    case 'inactive':
+      return 'bg-secondary'
+    case 'test-pulse':
+      return 'bg-info'
+    case 'error':
+      return 'bg-danger'
+    default:
+      return 'bg-secondary'
+  }
+})
+// Get chiller surge status - handles sequential idle time + surge protection
+const getChillerSurgeStatus = (actuator) => {
+  // Surge protection removed - return inactive status
+  return {
+    active: false,
+    message: 'Surge protection removed'
+  }
+}
+
+// WebSocket connection
+const WS_URL = process.env.VUE_APP_WS_URL || 'ws://localhost:5000/ws'
+const ws = ref(null)
+let reconnectAttempts = 0
+const MAX_RECONNECT_ATTEMPTS = 5
+
+// CRITICAL FIX: Add local countdown timer to ensure UI updates
+let localCountdownInterval = null
+
+const startLocalCountdown = () => {
+  if (localCountdownInterval) {
+    clearInterval(localCountdownInterval)
+  }
+  
+  localCountdownInterval = setInterval(() => {
+    let updated = false
+    
+    actuators.value.forEach((actuator, index) => {
+      // Skip countdown for schedule mode actuators (fan, chiller, pump) to reduce system processing
+      if (actuator.mode === 'auto' && actuator.schedule?.enabled && 
+          ['fan', 'chiller', 'pump'].includes(actuator.type)) {
+        return // Skip live countdown for these actuators in schedule mode
+      }
+      
+      if (actuator.status === 'active' && actuator.remainingTime > 0) {
+        actuators.value[index].remainingTime = Math.max(0, actuator.remainingTime - 1)
+        updated = true
+        
+        // Auto-stop when timer reaches zero
+        if (actuators.value[index].remainingTime <= 0) {
+          // The backend scheduler will handle the actual stop, we just update the UI
+        }
+      }
+    })
+    
+    // Force Vue reactivity if we updated any timers
+    if (updated) {
+      actuators.value = [...actuators.value]
+    }
+  }, 1000)
+}
+
+const stopLocalCountdown = () => {
+  if (localCountdownInterval) {
+    clearInterval(localCountdownInterval)
+    localCountdownInterval = null
+  }
+}
+
+// REMOVED: fetchLatestSensorReadings - now using WebSocket for real-time data
+// This function previously polled /readings/latest but is no longer needed since
+// sensor data comes via WebSocket in real-time through handleSensorUpdate()
 
 const connectWebSocket = () => {
   if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
-    console.error('Max WebSocket reconnection attempts reached, will try again in 60 seconds');
     setTimeout(() => {
-      reconnectAttempts = 0;
-      connectWebSocket();
-    }, 60000);
-    return;
+      reconnectAttempts = 0
+      connectWebSocket()
+    }, 60000)
+    return
   }
 
   try {
-    console.log('Attempting to connect WebSocket to:', WS_URL);
-    ws.value = new WebSocket(WS_URL);
+    ws.value = new WebSocket(WS_URL)
 
     ws.value.onopen = () => {
-      console.log('WebSocket connected successfully');
-      reconnectAttempts = 0;
-    };
+      reconnectAttempts = 0
+    }
 
-    let pingTimeout;
+    let pingTimeout
     const heartbeat = () => {
-      clearTimeout(pingTimeout);
+      clearTimeout(pingTimeout)
       pingTimeout = setTimeout(() => {
-        ws.value.close();
-      }, 45000);
-    };
+        ws.value.close()
+      }, 45000)
+    }
+
+
 
     ws.value.onmessage = (event) => {
-      heartbeat();
+      heartbeat()
       try {
-        const message = JSON.parse(event.data);
+        const message = JSON.parse(event.data)
         if (message.type === 'actuator_update') {
-          const updatedActuator = message.data;
-          const index = actuators.value.findIndex(a => a.id === updatedActuator.id);
-          if (index !== -1) {
+          const updatedActuator = message.data
+          const index = actuators.value.findIndex(a => a.id === updatedActuator.id)
+          if (index !== -1) {            
+            // Simple update with icon
             actuators.value[index] = {
-              ...actuators.value[index],
+              ...updatedActuator,
+              icon: getActuatorIcon(updatedActuator.type, updatedActuator.direction)
+            }
+            
+            // Handle timer state changes
+            const nowActive = updatedActuator.status === 'active'
+            const nowPaused = updatedActuator.status === 'paused'
+            
+            if (nowActive) {
+              // Starting fresh - use the remainingTime from backend
+              actuators.value[index].remainingTime = Number(updatedActuator.remainingTime) || Number(updatedActuator.duration) || 0
+           
+            } else if (nowActive && wasPaused) {
+              // CRITICAL: Resuming from pause - force update with backend remainingTime
+              actuators.value[index].remainingTime = Number(updatedActuator.remainingTime) || 0
+            
+              
+              // Force Vue reactivity update
+              actuators.value = [...actuators.value]
+            } else if (nowPaused && wasActive) {
+              // Pausing - use backend remainingTime if available, otherwise preserve existing
+              actuators.value[index].remainingTime = Number(updatedActuator.remainingTime) !== undefined ? 
+                Number(updatedActuator.remainingTime) : Number(existingActuator.remainingTime) || 0
+             
+            } else if (updatedActuator.status === 'idle') {
+              // Stopping - reset timer
+              actuators.value[index].remainingTime = 0
+            
+            } else if (nowActive && wasActive) {
+              // Already active - prefer backend remainingTime for accuracy
+              if (updatedActuator.remainingTime !== undefined) {
+                actuators.value[index].remainingTime = Number(updatedActuator.remainingTime)
+              
+              }
+            }
+              // Ensure remainingTime is always a valid number
+            if (isNaN(actuators.value[index].remainingTime)) {
+              actuators.value[index].remainingTime = 0
+            }
+            
+            // CRITICAL FIX: Restart local countdown timer when status changes to active
+            if (nowActive && !wasActive) {
+              // Restart the countdown timer to ensure UI updates
+              stopLocalCountdown()
+              startLocalCountdown()
+            } else if (nowActive && wasPaused) {
+              // Restart the countdown timer for resume scenario
+              stopLocalCountdown()
+              startLocalCountdown()
+            }
+          } else {
+            // New actuator
+            actuators.value.push({
               ...updatedActuator,
               icon: getActuatorIcon(updatedActuator.type, updatedActuator.direction),
-              remainingTime: Number(updatedActuator.remainingTime || 0),
-              nextScheduledRun: updatedActuator.nextScheduledRun,
-            };
+              remainingTime: updatedActuator.remainingTime || 0
+            })
           }
-        } 
-        // Handle fertilizer progress updates
-        else if (message.type === 'fertilizer_progress') {
-          handleFertilizerProgressUpdate(message.data);
+        } else if (message.type === 'fertilizer_progress') {
+          handleFertilizerProgressUpdate(message.data)
         }
+        // Note: sensor_update is now handled by the WebSocket service listener
       } catch (error) {
-        console.error('Error processing message:', error);
+
       }
-    };
+    }
 
     ws.value.onclose = (event) => {
-      clearTimeout(pingTimeout);
-      console.log('WebSocket disconnected, attempting to reconnect...');
-      reconnectAttempts++;
-      setTimeout(connectWebSocket, 3000);
-    };
+      clearTimeout(pingTimeout)
+      reconnectAttempts++
+      setTimeout(connectWebSocket, 3000)
+    }
 
     ws.value.onerror = (error) => {
-      console.error('WebSocket error:', error);
-      ws.value.close();
-    };
-  } catch (error) {
-    console.error('WebSocket connection error:', error);
-    reconnectAttempts++;
-    setTimeout(connectWebSocket, Math.min(1000 * Math.pow(2, reconnectAttempts), 10000));
-  }
-};
-
-// Add a reactive ref to store waiting fertilizer IDs from backend
-const waitingFertilizerIds = ref([]);
-
-// Modify the handleFertilizerProgressUpdate function to explicitly reset dispensing state
-const handleFertilizerProgressUpdate = (data) => {
-  console.log('Received fertilizer progress update:', data);
-  
-  // Track individual fertilizer amounts when available
-  if (data.fertilizers && Array.isArray(data.fertilizers)) {
-    data.fertilizers.forEach(fert => {
-      if (fert.id && fert.amount) {
-        activeFertilizerAmounts.value[fert.id] = fert.amount;
-      }
-    });
-  }
-  
-  // For manual dispensing
-  if (data.currentFertilizer && data.remainingTime) {
-    // Store the initial amount when starting this fertilizer
-    if (!activeFertilizerAmounts.value[data.currentFertilizer] && currentDispensingStep.value > 0) {
-      // Try to find the amount from our local fertilizer pumps data
-      const fertPump = fertilizerPumps.value.find(p => p.id === data.currentFertilizer);
-      if (fertPump && fertPump.amount) {
-        activeFertilizerAmounts.value[data.currentFertilizer] = fertPump.amount;
-      }
-    }
-  }
-  
-  if (data.isDispensing) {
-    // Set dispensing state to true when we receive an active dispensing update
-    isDispensingFertilizers.value = true;
-    
-    // Find irrigation pump and mark it as controlled by the fertilizer system
-    const irrigationPump = actuators.value.find(a => a.type === 'pump' && a.name === 'Irrigation Pump');
-    if (irrigationPump) {
-      irrigationPump.disabledByFertilizer = true;
-      irrigationPump.mode = 'rule';
-      irrigationPump.overrideMessage = 'Disabled during fertilizer dispensing';
-    }
-    
-    // Update progress information
-    if (data.currentStep !== undefined) currentDispensingStep.value = data.currentStep;
-    if (data.totalSteps !== undefined) totalDispensingSteps.value = data.totalSteps;
-    
-    // Handle countdown timer
-    if (data.remainingTime !== undefined) {
-      dispensingCountdown.value = data.remainingTime;
-      
-      // If we weren't already counting down, start the timer display
-      if (!dispensingTimerId.value) {
-        startDispensingTimer(data.remainingTime);
-      }
-    }
-    
-    // Handle auto-dosing specific updates
-    if (data.autoDosingMode) {
-      autoDosingActive.value = true;
-      
-      // Check for mixing state with proper validation
-      if (data.mixingState) {
-        autoDosingStatus.value = 'mixing';
-        
-        // Ensure we have a valid mixingTimeRemaining
-        let validMixingTime = 300; // Default 5 minutes
-        
-        if (data.mixingTimeRemaining !== undefined) {
-          const parsedTime = parseInt(data.mixingTimeRemaining);
-          if (!isNaN(parsedTime) && parsedTime > 0) {
-            validMixingTime = parsedTime;
-          } else {
-            console.warn('Invalid mixing time received:', data.mixingTimeRemaining);
-          }
-        }
-        
-        mixingCountdown.value = validMixingTime;
-        
-        // Start mixing timer if not already running and we have a valid time
-        if (!mixingTimerId.value && mixingCountdown.value > 0) {
-          console.log(`Starting mixing timer with ${mixingCountdown.value} seconds`);
-          startMixingTimer(mixingCountdown.value);
-        }
-      } else {
-        // If not in mixing state, make sure we stop any existing mixing timer
-        if (autoDosingStatus.value === 'mixing') {
-          stopMixingTimer();
-        }
-        autoDosingStatus.value = data.inDelay ? 'delay' : data.isDispensing ? 'dispensing' : 'waiting';
-      }
-      
-      // Update auto-dosing progress if provided
-      if (data.progress !== undefined) {
-        autoDosingProgress.value = data.progress;
-      }
-      
-      // Update EC readings if provided
-      if (data.currentEC !== undefined) {
-        currentEC.value = data.currentEC;
-      }
-      
-      // Update EC gap if provided
-      if (data.ecGap !== undefined) {
-        // No need to set ecGap directly since it's a computed property
-      }
-    }
-    
-    // IMPORTANT CHANGE: Only update the modal if it's ALREADY open
-    // but never automatically open it
-    if (isModalOpen()) {
-      // If modal is already open, ensure it stays updated
-      const modalElement = document.getElementById('combinedFertilizerModal');
-      if (!modalElement.classList.contains('show')) {
-        modalRefs.value.combinedFertilizer = new Modal(modalElement);
-        modalRefs.value.combinedFertilizer.show();
-      }
-    } 
-    // If modal isn't open and this is another device's process, just show a toast
-    else if (currentDispensingStep.value > 0 && !dispensingInitiator.value) {
-      if (typeof window.showToast === 'function') {
-        window.showToast(`Fertilizer dispensing in progress: Step ${currentDispensingStep.value} of ${totalDispensingSteps.value}`, 'info');
-      }
-    }
-  } else {
-    // Dispensing completed or stopped - EXPLICITLY SET dispensing state to false
-    isDispensingFertilizers.value = false;
-    stopDispensingTimer();
-    dispensingInitiator.value = false; // Reset initiator flag
-    
-    // Re-enable irrigation pump UI
-    const irrigationPump = actuators.value.find(a => a.type === 'pump' && a.name === 'Irrigation Pump');
-    if (irrigationPump) {
-      irrigationPump.disabledByFertilizer = false;
-      if (irrigationPump.previousMode) {
-        irrigationPump.mode = irrigationPump.previousMode;
-      }
-      irrigationPump.overrideMessage = null;
-    }
-    
-    if (data.error) {
-      // Show error toast if there was an error
-      if (typeof window.showToast === 'function') {
-        window.showToast('Fertilizer dispensing error: ' + data.error, 'error');
-      }
-      dispensingError.value = data.error;
-    } else if (data.completed) {
-      // Show success message if completed successfully
-      if (typeof window.showToast === 'function') {
-        window.showToast('Fertilizer dispensing completed successfully', 'success');
-      }
-      dispensingSuccess.value = true;
-      
-      // Close modal after short delay if it's open
-      setTimeout(() => {
-        if (isModalOpen()) {
-          closeCombinedFertilizerModal();
-        }
-      }, 1500);
-    } else if (data.stopped) {
-      // Show stopped message if manually stopped
-      if (typeof window.showToast === 'function') {
-        window.showToast('Fertilizer dispensing stopped', 'warning');
-      }
-    }
-    
-    // Reset auto-dosing state if it was in auto-dosing mode
-    if (data.autoDosingMode) {
-      // Only fully reset if this was a stopped or error message
-      if (data.stopped || data.error) {
-        autoDosingActive.value = false;
-        autoDosingStatus.value = null;
-      } 
-      // If completed, switch to waiting status
-      else if (data.completed) {
-        autoDosingStatus.value = 'waiting';
-      }
-    }
-    
-    // Reset progress counters
-    currentDispensingStep.value = data.currentStep || 0;
-    
-    // Debug log to confirm dispensing state was reset
-    console.log('Fertilizer dispensing process ended. isDispensingFertilizers =', isDispensingFertilizers.value);
-  }
-};
-
-// Helper function to check if the modal is currently open
-const isModalOpen = () => {
-  const modalElement = document.getElementById('combinedFertilizerModal');
-  return modalElement && modalElement.classList.contains('show');
-};
-
-// Legend modal control
-const showLegendModal = ref(false);
-const toggleLegendModal = () => {
-  showLegendModal.value = !showLegendModal.value;
-};
-
-// Combined fertilizer state
-const modalRefs = ref({
-  combinedFertilizer: null
-})
-const fertilizerPumps = ref([])
-const isDispensingFertilizers = ref(false)
-const fertilizerMode = ref('manual')
-const actualWaterVolume = ref(100) // Will be updated from sensor readings
-const targetEC = ref(0)    // Default 1.5 mS/cm
-const currentEC = ref(null)  // Will be updated from sensor readings
-
-// Add dispensing countdown timer variables
-const dispensingCountdown = ref(0)
-const dispensingTimerId = ref(null)
-const currentDispensingStep = ref(0)
-const totalDispensingSteps = ref(0)
-
-// Timing controls - Manual mode
-const dispensingDelayHours = ref(0)
-const dispensingDelayMinutes = ref(0)
-const dispensingDelaySeconds = ref(1)
-
-// Auto mode values - removing fertilizerRatio from here since it's now per pump
-const autoCheckIntervalHours = ref(0)
-const autoCheckIntervalMinutes = ref(1)
-const autoCheckIntervalSeconds = ref(0)
-const autoDispensingDelayHours = ref(0)
-const autoDispensingDelayMinutes = ref(0)
-const autoDispensingDelaySeconds = ref(5)
-
-// Add error state tracking
-const dispensingError = ref(null)
-const dispensingSuccess = ref(false)
-
-// Add this after your other reactive variables
-const isInDispenseDelay = ref(false)
-
-// Convert time components to seconds for calculations
-const dispensingDelay = computed(() => {
-  return (dispensingDelayHours.value * 3600) + 
-         (dispensingDelayMinutes.value * 60) + 
-         dispensingDelaySeconds.value;
-});
-
-const autoCheckInterval = computed(() => {
-  return (autoCheckIntervalHours.value * 3600) + 
-         (autoCheckIntervalMinutes.value * 60) + 
-         autoCheckIntervalSeconds.value;
-});
-
-const autoDispensingDelay = computed(() => {
-  return (autoDispensingDelayHours.value * 3600) + 
-         (autoDispensingDelayMinutes.value * 60) + 
-         autoDispensingDelaySeconds.value;
-});
-
-// Helper functions for dose controls
-const incrementDose = (pump) => {
-  if (pump.amount < 100) {
-    pump.amount++;
-  }
-}
-
-const decrementDose = (pump) => {
-  if (pump.amount > 1) {
-    pump.amount--;
-  }
-}
-
-// Function to get the display sequence number for each fertilizer
-const getDispenseSequence = (pump) => {
-  if (!pump.selected) return '';
-  const selectedPumps = fertilizerPumps.value.filter(p => p.selected);
-  const index = selectedPumps.findIndex(p => p.id === pump.id);
-  return index > -1 ? `#${index + 1}` : '';
-};
-
-const selectedFertilizerCount = computed(() => 
-  fertilizerPumps.value.filter(pump => pump.selected).length
-);
-
-const formatVolume = (volume) => {
-  if (volume === null || volume === undefined) return 'N/A';
-  if (volume < 1) return `${(volume * 1000).toFixed(0)} mL`;
-  return `${volume.toFixed(1)} L`;
-};
-
-const isFormValid = computed(() => {
-  if (fertilizerMode.value === 'manual') {
-    // Check that water volume is valid and at least one fertilizer is selected with valid amount
-    const hasValidSelection = fertilizerPumps.value.some(pump => 
-      pump.selected && 
-      pump.amount > 0
-    );
-    return actualWaterVolume.value > 0 && hasValidSelection;
-  } else {
-    // Auto mode validation with more checks
-    const hasValidSelection = fertilizerPumps.value.some(pump => 
-      pump.selectedAuto
-    );
-    return actualWaterVolume.value > 0 && 
-           targetEC.value > 0 &&
-           autoCheckInterval.value > 0 &&
-           hasValidSelection;
-  }
-});
-
-const hasSelectedFertilizers = computed(() => 
-  fertilizerPumps.value.some(pump => pump.selected && pump.amount > 0)
-);
-
-// Calculate individual fertilizer amount based on water volume and that pump's ratio
-const calculatePumpAmount = (pump) => {
-  // Use preset amount, but adjust for flow rate
-  const baseAmount = 5.0; // Default fixed amount
-  
-  // If pump has a very low flow rate, we might need to increase the amount
-  if (pump.flowRate && pump.flowRate < 30) {
-    return Math.min(10, baseAmount * (30 / pump.flowRate)).toFixed(1);
-  }
-  
-  return baseAmount.toFixed(1); // Default amount
-};
-
-// Calculate individual EC impact for a specific pump
-const calculatePumpECIncrease = (pump) => {
-  if (!actualWaterVolume.value || actualWaterVolume.value <= 0) return '0.00';
-  
-  // Simplified calculation: assuming 1 mL per L increases EC by about 0.1 units
-  const impact = (pump.amount * 0.1) / actualWaterVolume.value;
-  return impact.toFixed(2);
-};
-
-// Fetch sensor data
-const fetchLatestReadings = async () => {
-  try {
-    console.log('Fetching latest sensor readings from:', `${API_URL}/readings/latest`);
-    const { data } = await axios.get(`${API_URL}/readings/latest`, {
-      timeout: 8000 // Increased timeout for reliability
-    });
-    
-    if (data.success && data.data) {
-      // Extract water level and EC from readings
-      const readings = data.data.readings;
-      if (readings.waterLevel && readings.waterLevel.value !== undefined) {
-        // Convert water level percentage to estimated liters (assuming 100% = 100L)
-        actualWaterVolume.value = (readings.waterLevel.value / 100) * 100;
-        console.log('Updated water volume:', actualWaterVolume.value);
-      }
-      
-      if (readings.ec && readings.ec.value !== undefined) {
-        currentEC.value = readings.ec.value;
-        console.log('Updated EC value:', currentEC.value);
-      }
+      ws.value.close()
     }
   } catch (error) {
-    console.error('Error fetching sensor readings:', error);
-    // Display a more user-friendly message
-    if (error.code === 'ERR_NETWORK' || error.message === 'Network Error') {
-      console.warn('Network error detected. Check your API server connection.');
-      if (typeof window.showToast === 'function') {
-        window.showToast('Unable to fetch sensor readings. Check server connection.', 'warning');
-      }
-    }
+    reconnectAttempts++
+    setTimeout(connectWebSocket, Math.min(1000 * Math.pow(2, reconnectAttempts), 10000))
   }
-};
+}
 
-// Modal handling
-const openCombinedFertilizerModal = async () => {
-  // Reset error and success states
-  dispensingError.value = null;
-  dispensingSuccess.value = false; 
-  
-  // Reset and populate fertilizer pumps data
-  populateFertilizerPumps();
-  
-  // Fetch latest sensor readings
+// Force stop rule
+const forceStopRule = async (actuator) => {
+  if (!actuator.triggeredByRule) {
+    return
+  }
+
   try {
-    await fetchLatestReadings();
-  } catch (error) {
-    console.error('Error initializing fertilizer modal:', error);
-  }
-  
-  // Open modal
-  const modalElement = document.getElementById('combinedFertilizerModal');
-  if (modalElement) {
-    modalRefs.value.combinedFertilizer = new Modal(modalElement);
-    modalRefs.value.combinedFertilizer.show();
-  }
-}
+    isStoppingRule.value = true
 
-const closeCombinedFertilizerModal = () => {
-  if (modalRefs.value.combinedFertilizer) {
-    modalRefs.value.combinedFertilizer.hide();
-  }
-}
+    const response = await axios.patch(`${API_URL}/rules/${actuator.triggeredByRule}/toggle`)
 
-// Function to populate fertilizer pumps data - updated to include water and fertilizer amount fields
-const populateFertilizerPumps = () => {
-  fertilizerPumps.value = actuators.value
-    .filter(a => a.type === 'fertilizer-pump')
-    .map(pump => {
-      return {
-        id: pump.id,
-        name: pump.name,
-        nutrientType: pump.nutrientType || `Fertilizer ${pump.name.slice(-1)}`,
-        selected: false,
-        selectedAuto: true, // Default selected in auto mode
-        amount: 5, // Default amount for manual mode
-        flowRate: pump.flowRate || 60, // Store flowRate for calculations
-      };
-    });
-}
-
-// Main action functions
-const startFertilizerDispensing = async () => {
-  if (fertilizerMode.value === 'manual') {
-    // Validate there's at least one fertilizer selected
-    const selectedPumps = fertilizerPumps.value.filter(p => p.selected && p.amount > 0);
-    if (selectedPumps.length === 0) {
+    if (response.data.success) {
       if (typeof window.showToast === 'function') {
-        window.showToast('Please select at least one fertilizer and set amount', 'warning');
-      }
-      return;
-    }
-    
-    // Store amounts for selected pumps
-    selectedPumps.forEach(pump => {
-      activeFertilizerAmounts.value[pump.id] = pump.amount;
-    });
-    
-    // Set UI state to dispensing
-    isDispensingFertilizers.value = true;
-    dispensingError.value = null;
-    dispensingSuccess.value = false;
-    dispensingInitiator.value = true; // Mark this device as the initiator
-    
-    try {
-      // Prepare data for backend - now including flowRate for accurate dispensing
-      const dispensingData = {
-        fertilizers: selectedPumps.map(pump => ({
-          id: pump.id,
-          amount: pump.amount,
-          flowRate: pump.flowRate // Include flow rate for calculation
-        })),
-        dispensingDelay: dispensingDelay.value,
-        totalWaterVolume: actualWaterVolume.value
-      };
-      
-      // Send request to backend to handle the dispensing process
-      const response = await axios.post(`${API_URL}/actuators/fertilizer/combined`, dispensingData);
-      console.log('Fertilizer dispensing initiated:', response.data);
-      
-      // The dispensing process is now managed by backend
-      // Frontend will receive progress updates via WebSocket
-    } catch (error) {
-      console.error('Error initiating fertilizer dispensing:', error);
-      dispensingError.value = error.message || 'Failed to initiate fertilizer dispensing';
-      isDispensingFertilizers.value = false;
-      dispensingInitiator.value = false; // Reset initiator flag
-      
-      if (typeof window.showToast === 'function') {
-        window.showToast('Failed to initiate fertilizer dispensing: ' + dispensingError.value, 'error');
-      }
-    }
-  } else {
-    // Auto dosing - enhanced with more parameters and validation
-    const selectedPumps = fertilizerPumps.value.filter(p => p.selectedAuto);
-    
-    if (selectedPumps.length === 0) {
-      if (typeof window.showToast === 'function') {
-        window.showToast('Please select at least one fertilizer for auto-dosing', 'warning');
-      }
-      return;
-    }
-    
-    if (!targetEC.value || targetEC.value <= 0) {
-      if (typeof window.showToast === 'function') {
-        window.showToast('Please set a valid target EC value', 'warning');
-      }
-      return;
-    }
-    
-    // Prepare auto-dosing config with fertilizer and water amounts
-    // Include flow rates for each fertilizer pump
-    const autoDoseConfig = {
-      targetEC: targetEC.value,
-      checkInterval: autoCheckInterval.value,
-      dispensingDelay: autoDispensingDelay.value,
-      currentEC: currentEC.value,
-      waterVolume: actualWaterVolume.value,
-      fertilizers: selectedPumps.map(p => ({
-        id: p.id,
-        name: p.name,
-        priority: p.priority || 1,
-        flowRate: p.flowRate || 60 // Include the flow rate for accurate dispensing
-      }))
-    };
-    
-    // Log the configuration for debugging
-    console.log('Auto-dosing configuration:', autoDoseConfig);
-    
-    try {
-      isDispensingFertilizers.value = true;
-      dispensingError.value = null;
-      
-      const response = await axios.post(`${API_URL}/actuators/fertilizer/auto-dose`, autoDoseConfig);
-      
-      console.log('Auto-dosing response:', response.data);
-      
-      if (response.data.success) {
-        // Set auto-dosing as active
-        autoDosingActive.value = true;
-        autoDosingStatus.value = 'waiting';
-        
-        // Initial status update
-        await updateAutoDosingStatus();
-        
-        // Set up regular status updates
-        autoStatusRefreshInterval.value = setInterval(updateAutoDosingStatus, 5000);
-        
-        // Show toast notification
-        if (typeof window.showToast === 'function') {
-          window.showToast(`Auto-dosing started. Target EC: ${targetEC.value} mS/cm, Check interval: ${formatTime(autoCheckInterval.value)}`, 'success');
-        } else {
-          alert(`Auto-dosing started. Target EC: ${targetEC.value} mS/cm`);
-        }
-        
-        // Close modal after successful setup
-        closeCombinedFertilizerModal();
-      } else {
-        throw new Error(response.data.message || 'Unknown error starting auto-dosing');
-      }
-    } catch (error) {
-      console.error('Error setting up auto-dosing:', error);
-      dispensingError.value = error.message || 'Failed to start auto-dosing';
-      
-      if (typeof window.showToast === 'function') {
-        window.showToast('Failed to start auto-dosing: ' + dispensingError.value, 'error');
-      } else {
-        alert('Failed to start auto-dosing: ' + dispensingError.value);
-      }
-    } finally {
-      isDispensingFertilizers.value = false;
-    }
-  }
-};
-
-// Remove the dispenseCombinedFertilizers function as it's now handled by backend
-// Instead, we'll rely on WebSocket updates from the backend
-
-// Emergency stop - modified to work with backend-driven process
-const emergencyStopDispensing = async () => {
-  try {
-    // Clear all timers
-    stopDispensingTimer();
-    
-    if (fertilizerMode.value === 'manual') {
-      // Send emergency stop request to backend
-      await axios.post(`${API_URL}/actuators/fertilizer/combined/stop`);
-      
-      // Reset UI state
-      isDispensingFertilizers.value = false;
-      dispensingSuccess.value = false;
-      dispensingError.value = 'Process cancelled by user';
-      dispensingInitiator.value = false; // Reset initiator flag
-      
-      // Show notification
-      if (typeof window.showToast === 'function') {
-        window.showToast('Fertilizer dispensing stopped', 'error');
-      } else {
-        alert('Fertilizer dispensing stopped');
+        window.showToast(`Rule automation stopped for ${actuator.name}`, 'success')
       }
     } else {
-      // Auto-dosing mode stop
-      await stopAutoDosing();
-      dispensingInitiator.value = false; // Reset initiator flag
+      throw new Error(response.data.message || 'Failed to disable rule')
     }
   } catch (error) {
-    console.error('Error during emergency stop:', error);
-    
-    // Reset UI state even if there was an error
-    isDispensingFertilizers.value = false;
-    dispensingInitiator.value = false; // Reset initiator flag
-  } finally {
-    // Close modal to ensure UI is usable
-    closeCombinedFertilizerModal();
-  }
-};
+    let errorMessage = 'Failed to stop rule automation'
+    if (error.response?.data?.message) {
+      errorMessage = error.response.data.message
+    } else if (error.message) {
+      errorMessage = error.message
+    }
 
-// Function to format the dispensing timer
+    if (typeof window.showToast === 'function') {
+      window.showToast(errorMessage, 'error')
+    } else {
+      window.showToast('Error: ' + errorMessage, 'error')
+    }
+  } finally {
+    isStoppingRule.value = false
+  }
+}
+
+// Timer functions
 const formatDispensingTimer = () => {
   if (dispensingCountdown.value <= 0) return 'Starting next...'
   return formatTime(dispensingCountdown.value)
 }
 
-// Function to start a countdown timer for dispensing
 const startDispensingTimer = (seconds) => {
-  // Clear any existing timer first
   stopDispensingTimer()
-  
   dispensingCountdown.value = seconds
   dispensingTimerId.value = setInterval(() => {
-    dispensingCountdown.value -= 1;
+    dispensingCountdown.value -= 1
     if (dispensingCountdown.value <= 0) {
       stopDispensingTimer()
     }
   }, 1000)
 }
 
-// Function to stop the dispensing timer
 const stopDispensingTimer = () => {
   if (dispensingTimerId.value) {
     clearInterval(dispensingTimerId.value)
@@ -1406,630 +724,917 @@ const stopDispensingTimer = () => {
   }
 }
 
-// Format time functions
-const formatTime = (seconds) => {
-  if (!seconds) return '';
-  const wholeSeconds = Math.floor(seconds);
-  const hrs = Math.floor(wholeSeconds / 3600);
-  const mins = Math.floor((wholeSeconds % 3600) / 60);
-  const secs = wholeSeconds % 60;
-  return `${hrs.toString().padStart(2, '0')}:${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
-};
+const startMixingTimer = (seconds) => {
+  stopMixingTimer()
+  
+  let validSeconds
+  if (typeof seconds === 'string') {
+    validSeconds = parseInt(seconds, 10)
+  } else if (typeof seconds === 'number') {
+    validSeconds = seconds
+  } else {
+    validSeconds = 300
+  }
 
-const formatDelayDisplay = () => {
-  let parts = [];
-  if (dispensingDelayHours.value > 0) {
-    parts.push(`${dispensingDelayHours.value}h`);
+  if (isNaN(validSeconds) || validSeconds < 0) {
+    validSeconds = 300
+  } else {
+    validSeconds = Math.min(3600, Math.floor(validSeconds))
   }
-  if (dispensingDelayMinutes.value > 0) {
-    parts.push(`${dispensingDelayMinutes.value}m`);
+
+  mixingCountdown.value = validSeconds
+  mixingTimerId.value = setInterval(() => {
+    if (mixingCountdown.value <= 0) {
+      stopMixingTimer()
+      updateAutoDosingStatus()
+    } else {
+      mixingCountdown.value -= 1
+    }
+  }, 1000)
+}
+
+const stopMixingTimer = () => {
+  if (mixingTimerId.value) {
+    clearInterval(mixingTimerId.value)
+    mixingTimerId.value = null
   }
-  if (dispensingDelaySeconds.value > 0 || parts.length === 0) {
-    parts.push(`${dispensingDelaySeconds.value}s`);
+}
+
+// Auto-dosing functions
+const updateAutoDosingStatus = async () => {
+  if (!autoDosingActive.value) return
+
+  try {
+    const response = await axios.get(`${API_URL}/actuators/fertilizer/auto-dose/status`)
+
+    if (response.data.success && response.data.data) {
+      const statusData = response.data.data
+
+      if (!statusData.active) {
+        autoDosingActive.value = false
+        autoDosingStatus.value = null
+        if (nextCheckTimerId.value) {
+          clearInterval(nextCheckTimerId.value)
+          nextCheckTimerId.value = null
+        }
+        if (autoStatusRefreshInterval.value) {
+          clearInterval(autoStatusRefreshInterval.value)
+          autoStatusRefreshInterval.value = null
+        }
+        return
+      }
+
+      // Update EC values
+      if (statusData.currentEC !== undefined) {
+        currentEC.value = statusData.currentEC
+      }
+      if (statusData.targetEC !== undefined) {
+        targetEC.value = statusData.targetEC
+      }
+
+      // Calculate progress based on EC gap
+      if (currentEC.value !== null && statusData.targetEC) {
+        let current = Number(currentEC.value)
+        const target = Number(statusData.targetEC)
+        
+        // Convert current EC if needed
+        if (current > 100) {
+          current = current / 1000
+        }
+        
+        const progressPercentage = Math.min(100, Math.max(0, (current / target) * 100))
+        autoDosingProgress.value = progressPercentage
+      }
+
+      // Handle different phases of auto-dosing
+      if (statusData.inMixingPhase) {
+        autoDosingStatus.value = 'mixing'
+        if (statusData.mixingEndTime) {
+          const now = Date.now()
+          const mixingEnd = new Date(statusData.mixingEndTime).getTime()
+          const calculatedCountdown = Math.max(0, Math.round((mixingEnd - now) / 1000))
+          if (calculatedCountdown > 0 && calculatedCountdown < 3600) {
+            mixingCountdown.value = calculatedCountdown
+          }
+          if (!mixingTimerId.value && mixingCountdown.value > 0) {
+            startMixingTimer(mixingCountdown.value)
+          }
+        } else if (statusData.mixingTimeRemaining) {
+          const parsedTime = parseInt(statusData.mixingTimeRemaining)
+          if (!isNaN(parsedTime) && parsedTime > 0) {
+            mixingCountdown.value = parsedTime
+            if (!mixingTimerId.value) {
+              startMixingTimer(parsedTime)
+            }
+          }
+        }
+      } else {
+        if (autoDosingStatus.value === 'mixing') {
+          stopMixingTimer()
+        }
+
+        const now = Date.now()
+
+        // Check if currently dispensing
+        if (statusData.recentlyActive && statusData.recentlyActive.length > 0) {
+          autoDosingStatus.value = 'dispensing'
+          currentAutoStep.value = statusData.currentStep || 1
+          totalAutoSteps.value = statusData.totalSteps || statusData.recentlyActive.length
+        }
+        // Check if in delay period between dispensing cycles
+        else if (statusData.lastDispensing) {
+          const lastDispenseTime = new Date(statusData.lastDispensing).getTime()
+          const timeSinceDispense = (now - lastDispenseTime) / 1000
+          
+          if (timeSinceDispense < (statusData.dispensingDelay || 5)) {
+            autoDosingStatus.value = 'delay'
+            delayCountdown.value = Math.max(0, (statusData.dispensingDelay || 5) - timeSinceDispense)
+          } else {
+            autoDosingStatus.value = 'waiting'
+          }
+        }
+        // Default to waiting state
+        else {
+          autoDosingStatus.value = 'waiting'
+        }
+      }
+
+      // Update next check countdown for continuous monitoring
+      if (statusData.nextCheckTime) {
+        const now = Date.now()
+        const nextCheckTime = new Date(statusData.nextCheckTime).getTime()
+        nextCheckCountdown.value = Math.max(0, Math.round((nextCheckTime - now) / 1000))
+      } else if (statusData.lastCheck && statusData.checkInterval) {
+        const lastCheckTime = new Date(statusData.lastCheck).getTime()
+        const nextCheckTime = lastCheckTime + (statusData.checkInterval * 1000)
+        nextCheckCountdown.value = Math.max(0, Math.round((nextCheckTime - now) / 1000))
+      }
+
+      // Check if target EC is reached and stop if needed
+      if (statusData.targetReached) {
+        if (typeof window.showToast === 'function') {
+          window.showToast('Target EC reached! Auto-dosing completed.', 'success')
+        }
+        stopAutoDosing()
+        return
+      }
+
+      // Check if maximum cycles reached
+      if (statusData.maxCyclesReached) {
+        if (typeof window.showToast === 'function') {
+          window.showToast('Maximum dosing cycles reached. Auto-dosing stopped.', 'warning')
+        }
+        stopAutoDosing()
+        return
+      }
+
+      // If still active and not at target, ensure we continue monitoring
+      if (autoDosingStatus.value === 'waiting' && !autoStatusRefreshInterval.value) {
+        autoStatusRefreshInterval.value = setInterval(updateAutoDosingStatus, 5000)
+      }
+    }
+  } catch (error) {
+    console.error('Error updating auto-dosing status:', error)
+    // Don't stop auto-dosing on error, just log it
   }
-  return parts.join(' ');
-};
+}
+
+const initializeAutoDosingState = async () => {
+  try {
+    const response = await axios.get(`${API_URL}/actuators/fertilizer/auto-dose/status`)
+    if (response.data.success && response.data.data) {
+      const statusData = response.data.data
+      if (statusData.active) {
+        autoDosingActive.value = true
+        targetEC.value = statusData.targetEC || targetEC.value
+        if (statusData.currentEC !== undefined) {
+          currentEC.value = statusData.currentEC
+        }
+        autoDosingStatus.value = 'waiting'
+        
+        // Start continuous monitoring
+        if (autoStatusRefreshInterval.value) {
+          clearInterval(autoStatusRefreshInterval.value)
+        }
+        autoStatusRefreshInterval.value = setInterval(updateAutoDosingStatus, 5000)
+        
+        // Immediate status update
+        await updateAutoDosingStatus()
+        
+        if (typeof window.showToast === 'function') {
+          window.showToast('Auto-dosing is active. Click Combined Fertilizer to view status.', 'info')
+        }
+      }
+    }
+  } catch (error) {
+    console.error('Error initializing auto-dosing state:', error)
+  }
+}
+
+const handleFertilizerProgressUpdate = (data) => {
+  // Process fertilizer progress update from websocket
+
+  // CRITICAL FIX: Validate and clean fertilizer ID arrays
+  if (data.completedFertilizerIds && data.waitingFertilizerIds) {
+    const completedSet = new Set(data.completedFertilizerIds);
+    const cleanWaitingIds = data.waitingFertilizerIds.filter(id => !completedSet.has(id));
+    if (cleanWaitingIds.length !== data.waitingFertilizerIds.length) {
+      console.warn('Cleaned waiting fertilizer list in ActuatorControls');
+      data.waitingFertilizerIds = cleanWaitingIds;
+    }
+    waitingFertilizerIds.value = cleanWaitingIds;
+  }
+
+  // CRITICAL FIX: Always update currentEC when provided in any message
+  if (data.currentEC !== undefined && data.currentEC !== null) {
+    const previousEC = currentEC.value
+    currentEC.value = Number(data.currentEC)
+    // Only log significant changes
+    if (!previousEC || Math.abs(currentEC.value - previousEC) > 0.1) {
+   
+    }
+    if (combinedFertilizerModalRef.value) {
+      combinedFertilizerModalRef.value.updateCurrentEC(currentEC.value)
+    }
+  }
+
+  // Update target EC if provided
+  if (data.targetEC !== undefined && data.targetEC !== null) {
+    const previousTarget = targetEC.value;
+    targetEC.value = Number(data.targetEC);
+    // Only log when target changes
+    if (previousTarget !== targetEC.value) {
+   
+    }
+  }
+
+  // Update auto-dosing active state
+  if (data.autoDosingMode !== undefined) {
+    autoDosingActive.value = !!data.autoDosingMode
+  }
+  if (data.autoDosingActive !== undefined) {
+    autoDosingActive.value = !!data.autoDosingActive
+  }
+
+  // Track fertilizer amounts
+  if (data.fertilizers && Array.isArray(data.fertilizers)) {
+    data.fertilizers.forEach(fert => {
+      if (fert.id && fert.amount) {
+        activeFertilizerAmounts.value[fert.id] = fert.amount
+      }
+    })
+  }
+
+  // Store initial amount for manual dispensing
+  if (data.currentFertilizer && data.remainingTime) {
+    if (!activeFertilizerAmounts.value[data.currentFertilizer] && currentDispensingStep.value > 0) {
+      const fertPump = fertilizerPumps.value.find(p => p.id === data.currentFertilizer)
+      if (fertPump && fertPump.amount) {
+        activeFertilizerAmounts.value[data.currentFertilizer] = fertPump.amount
+      }
+    }
+  }
+
+  // Enhanced fertilizer ID tracking
+  if (data.waitingFertilizerIds) {
+    waitingFertilizerIds.value = data.waitingFertilizerIds
+  }
+
+  // Track completed fertilizers and remove from active amounts
+  if (data.completedFertilizerIds) {
+    data.completedFertilizerIds.forEach(id => {
+      if (activeFertilizerAmounts.value[id]) {
+        delete activeFertilizerAmounts.value[id]
+      }
+      const waitingIndex = waitingFertilizerIds.value.indexOf(id)
+      if (waitingIndex > -1) {
+        waitingFertilizerIds.value.splice(waitingIndex, 1)
+      }
+    })
+  }
+
+  // Ensure current fertilizer is not in waiting list when dispensing
+  if (data.currentFertilizer && data.isDispensing) {
+    const currentIndex = waitingFertilizerIds.value.indexOf(data.currentFertilizer)
+    if (currentIndex > -1) {
+      waitingFertilizerIds.value.splice(currentIndex, 1)
+    }
+  }
+
+  // --- CRITICAL: Use backend status string for auto-dosing status ---
+  if (data.status) {
+    autoDosingStatus.value = data.status
+  } else if (data.isDispensing) {
+    autoDosingStatus.value = 'dispensing'
+  } else if (data.mixingState) {
+    autoDosingStatus.value = 'mixing'
+  } else if (data.targetReached) {
+    autoDosingStatus.value = 'complete'
+  } else if (data.testPulseActive) {
+    autoDosingStatus.value = 'test-pulse'
+  } else if (data.autoDosingMode) {
+    autoDosingStatus.value = 'waiting'
+  } else {
+    autoDosingStatus.value = null
+  }
+
+  // --- Sync all other relevant fields ---
+  isDispensingFertilizers.value = !!data.isDispensing
+  mixingCountdown.value = data.mixingTimeRemaining !== undefined ? Number(data.mixingTimeRemaining) : 0
+  currentAutoStep.value = data.currentCycle !== undefined ? Number(data.currentCycle) : 0
+  totalAutoSteps.value = data.maxCycles !== undefined ? Number(data.maxCycles) : 0
+  autoDosingProgress.value = (data.maxCycles && data.currentCycle)
+    ? Math.round((data.currentCycle / data.maxCycles) * 100)
+    : 0
+  dispensingCountdown.value = data.dispensingCountdown || 0
+  delayCountdown.value = data.delayCountdown || 0
+  nextCheckCountdown.value = data.nextCheckCountdown || 0
+  currentWaterLevel.value = data.waterLevel !== undefined ? Number(data.waterLevel) : currentWaterLevel.value
+
+  // Handle timers for mixing and dispensing
+  if (data.isDispensing && data.remainingTime && data.remainingTime > 0) {
+    startDispensingTimer(data.remainingTime)
+  } else {
+    stopDispensingTimer()
+  }
+
+  if (data.mixingState && data.mixingTimeRemaining && data.mixingTimeRemaining > 0) {
+    startMixingTimer(Number(data.mixingTimeRemaining))
+  } else {
+    stopMixingTimer()
+  }
+
+  // Handle next check countdown timer
+  if (data.nextCheckTime) {
+    const now = Date.now()
+    const timeUntilNext = Math.max(0, Math.floor((data.nextCheckTime - now) / 1000))
+    nextCheckCountdown.value = timeUntilNext
+    if (nextCheckTimerId.value) clearInterval(nextCheckTimerId.value)
+    nextCheckTimerId.value = setInterval(() => {
+      nextCheckCountdown.value = Math.max(0, nextCheckCountdown.value - 1)
+      if (nextCheckCountdown.value <= 0) {
+        clearInterval(nextCheckTimerId.value)
+        nextCheckTimerId.value = null
+      }
+    }, 1000)
+  }
+
+  // Handle errors
+  if (data.error) {
+    if (typeof window.showToast === 'function') {
+      window.showToast(data.message || 'Auto-dosing error occurred', 'error')
+    }
+    autoDosingActive.value = false
+    autoDosingStatus.value = null
+  }
+
+}// Modal handlers
+const toggleLegendModal = () => {
+  showLegendModal.value = !showLegendModal.value
+}
+
+const openCombinedFertilizerModal = () => {
+  populateFertilizerPumps()
+  
+  // Determine which tab should be active based on current state
+  let initialMode = 'manual' // default
+  
+  if (autoDosingActive.value) {
+    // Auto-dosing is active, show auto tab
+    initialMode = 'auto'
+  } else if (isDispensingFertilizers.value) {
+    // Manual dispensing is active, show manual tab
+    initialMode = 'manual'
+  }
+  // If neither is active, keep default 'manual'
+  
+  // Data will be available via WebSocket - removed background polling
+  
+  combinedFertilizerModalRef.value?.openModal(initialMode)
+}
+
+const closeCombinedFertilizerModal = () => {
+  // Handle modal closing if needed
+}
+
+const openSurgeProtectionModal = (actuator, reason = 'Emergency bypass') => {
+  surgeProtectionModalRef.value?.openSurgeProtectionModal(actuator, reason)
+}
+
+const handleSurgeProtectionBypass = ({ actuator, updatedData }) => {
+  
+  const actuatorIndex = actuators.value.findIndex(a => a.id === actuator.id)
+  if (actuatorIndex !== -1) {
+    // Force update with new data
+    actuators.value[actuatorIndex] = {
+      ...actuators.value[actuatorIndex],
+      ...updatedData,
+      // Ensure proper icon update
+      icon: getActuatorIcon(updatedData.type || actuators.value[actuatorIndex].type, 
+                           updatedData.direction || actuators.value[actuatorIndex].direction)
+    }
+    
+    // Force reactivity update
+    actuators.value = [...actuators.value]
+  }
+}
+
+const handleSurgeProtectionModalClosed = () => {
+  // Handle modal closing if needed
+}
+
+// Populate fertilizer pumps like in old implementation
+const populateFertilizerPumps = () => {
+  const existingPumps = fertilizerPumps.value || []
+  
+  fertilizerPumps.value = actuators.value
+    .filter(a => a.type === 'fertilizer-pump')
+    .map(pump => {
+      // Find existing pump data to preserve user settings
+      const existingPump = existingPumps.find(p => p.id === pump.id)
+      
+      return {
+        id: pump.id,
+        name: pump.name,
+        nutrientType: pump.nutrientType || `Fertilizer ${pump.name.slice(-1)}`,
+        selected: existingPump?.selected || false,
+        selectedAuto: existingPump?.selectedAuto ?? true,
+        amount: existingPump?.amount || 5, // Preserve user's amount setting
+        flowRate: pump.flowRate || 60,
+      }
+    })
+}
+
+// Enhanced fertilizer control methods from old implementation
+const startFertilizerDispensing = async (config) => {
+  try {
+    dispensingInitiator.value = true
+    
+    // Enhanced validation for auto mode
+    if (config.mode === 'auto') {
+      if (!config.targetEC) {
+        throw new Error('Target EC is required for auto-dosing')
+      }
+      if (config.currentEC === null || config.currentEC === undefined) {
+        throw new Error('Current EC reading is required for auto-dosing')
+      }
+      if (!config.settings) {
+        throw new Error('Auto-dosing settings are required')
+      }
+      if (!config.fertilizers || config.fertilizers.length === 0) {
+        throw new Error('At least one fertilizer must be selected for auto-dosing')
+      }
+
+      // Add continuous monitoring settings
+      config.continuousMonitoring = true
+      config.maxCycles = config.settings.maxCycles || 20
+      config.ecTolerance = config.settings.ecTolerance || 0.2
+    } else {
+      // Manual mode: Store amounts for tracking
+      config.fertilizers.forEach(fert => {
+        if (fert.amount) {
+          activeFertilizerAmounts.value[fert.id] = fert.amount
+        }
+      })
+    }
+
+    const endpoint = config.mode === 'auto' 
+      ? `${API_URL}/actuators/fertilizer/auto-dose`
+      : `${API_URL}/actuators/fertilizer/combined`
+
+    const response = await axios.post(endpoint, config)
+
+    if (response.data.success) {
+      const message = config.mode === 'auto' 
+        ? 'Auto-dosing started successfully - will continue until target EC is reached'
+        : 'Fertilizer dispensing started successfully'
+      
+      if (typeof window.showToast === 'function') {
+        window.showToast(message, 'success')
+      }
+
+      // Start auto-dosing monitoring if in auto mode
+      if (config.mode === 'auto') {
+        autoDosingActive.value = true
+        autoDosingStatus.value = 'waiting'
+        
+        // Start continuous monitoring immediately
+        if (autoStatusRefreshInterval.value) {
+          clearInterval(autoStatusRefreshInterval.value)
+        }
+        autoStatusRefreshInterval.value = setInterval(updateAutoDosingStatus, 5000)
+        
+        // Immediate status check
+        setTimeout(updateAutoDosingStatus, 1000)
+      }
+    } else {
+      throw new Error(response.data.message || 'Failed to start dispensing')
+    }
+  } catch (error) {
+    dispensingInitiator.value = false
+    
+    let errorMessage = 'Failed to start dispensing'
+    if (error.response?.data?.message) {
+      errorMessage = error.response.data.message
+    } else if (error.message) {
+      errorMessage = error.message
+    }
+    
+    if (typeof window.showToast === 'function') {
+      window.showToast(errorMessage, 'error')
+    }
+  }
+}
+
+// Enhanced stop auto-dosing to properly clean up monitoring
+const stopAutoDosing = async () => {
+  try {
+    await axios.post(`${API_URL}/actuators/fertilizer/auto-dose/stop`)
+    
+    autoDosingActive.value = false
+    autoDosingStatus.value = null
+    autoDosingProgress.value = 0
+    dispensingInitiator.value = false
+
+    // Clean up all timers and monitoring
+    if (nextCheckTimerId.value) {
+      clearInterval(nextCheckTimerId.value)
+      nextCheckTimerId.value = null
+    }
+    if (autoStatusRefreshInterval.value) {
+      clearInterval(autoStatusRefreshInterval.value)
+      autoStatusRefreshInterval.value = null
+    }
+    if (mixingTimerId.value) {
+      clearInterval(mixingTimerId.value)
+      mixingTimerId.value = null
+    }
+
+    if (typeof window.showToast === 'function') {
+      window.showToast('Auto-dosing stopped successfully', 'success')
+    }
+  } catch (error) {
+    if (typeof window.showToast === 'function') {
+      window.showToast('Failed to stop auto-dosing: ' + error.message, 'error')
+    }
+  }
+}
+
+// Utility functions
+const getModeIcon = (mode) => {
+  switch (mode) {
+    case 'auto': return 'fas fa-clock'
+    case 'rule': return 'fas fa-robot'
+    default: return 'fas fa-hand'
+  }
+}
+
+const getModeClass = (actuator) => {
+  if (actuator.type === 'chiller' && getChillerSurgeStatus(actuator)?.active) {
+    return 'surge-protection'
+  }
+  if (actuator.overrideMode) {
+    return 'rule'
+  }
+  return actuator.mode
+}
+
+const getNextRunCountdown = (actuator) => {
+  if (!actuator.nextScheduledRun) return 0
+  const now = Date.now()
+
+  let nextRun
+  if (typeof actuator.nextScheduledRun === 'number') {
+    nextRun = actuator.nextScheduledRun
+  } else if (typeof actuator.nextScheduledRun === 'string') {
+    nextRun = Date.parse(actuator.nextScheduledRun)
+  } else {
+    return 0
+  }
+
+  const countdown = Math.max(0, Math.floor((nextRun - now) / 1000))
+  const maxReasonableCountdown = 24 * 60 * 60
+
+  if (countdown > maxReasonableCountdown && actuator.schedule?.interval) {
+    const intervalSeconds = (actuator.schedule.interval.hours * 3600) +
+      (actuator.schedule.interval.minutes * 60) +
+      actuator.schedule.interval.seconds
+
+    if (countdown > intervalSeconds) {
+      return intervalSeconds
+    }
+  }
+
+  return countdown
+}
+
+const isScheduledToday = (actuator) => {
+  if (!actuator.schedule || !actuator.schedule.enabled) return false
+  if (!actuator.schedule.activeDays || actuator.schedule.activeDays.length === 0) return false
+  const now = new Date()
+  const currentDay = now.toLocaleDateString('en-US', { weekday: 'long' }).toLowerCase()
+  return actuator.schedule.activeDays.includes(currentDay)
+}
+
+const getStatusClass = (actuator) => {
+  if (actuator.type === 'fertilizer-pump' || actuator.type === 'ph-pump') {
+    if (actuator.enabled === false || actuator.isActive === false) {
+      return 'status-disabled'
+    } else if (actuator.status === 'active') {
+      return 'status-active'
+    } else {
+      return 'status-idle'
+    }
+  }
+  return `status-${actuator.status}`
+}
+
+const isPumpActive = (actuator) => {
+  return (actuator.type === 'fertilizer-pump' || actuator.type === 'ph-pump') &&
+    actuator.status === 'active'
+}
+
+const isWaitingForDispensing = (actuator) => {
+  if (!isDispensingFertilizers.value || actuator.type !== 'fertilizer-pump') {
+    return false
+  }
+  // Don't show as waiting if it has an active amount (currently dispensing or completed)
+  if (activeFertilizerAmounts.value[actuator.id]) {
+    return false
+  }
+  return waitingFertilizerIds.value.includes(actuator.id)
+}
+const getActiveFertilizerAmount = (pumpId) => {
+  const actuator = actuators.value.find(a => a.id === pumpId)
+  if (actuator && actuator.status === 'idle') {
+    return null
+  }
+
+  if (!isDispensingFertilizers.value) {
+    return null
+  }
+
+  if (activeFertilizerAmounts.value[pumpId]) {
+    return activeFertilizerAmounts.value[pumpId]
+  }
+
+  return null
+}
+
+const formatTime = (seconds) => {
+  if (!seconds) return ''
+  const wholeSeconds = Math.floor(seconds)
+  const hrs = Math.floor(wholeSeconds / 3600)
+  const mins = Math.floor((wholeSeconds % 3600) / 60)
+  const secs = wholeSeconds % 60
+  return `${hrs.toString().padStart(2, '0')}:${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`
+}
+
+// Format schedule time as HH:MM:SS AM/PM
+const formatScheduleTime = (timestamp) => {
+  if (!timestamp) return 'N/A'
+  const date = new Date(timestamp)
+  return date.toLocaleTimeString('en-US', { 
+    hour12: true, 
+    hour: '2-digit', 
+    minute: '2-digit', 
+    second: '2-digit' 
+  })
+}
+
+// Calculate when the currently running actuator will finish
+const getRunningUntilTime = (actuator) => {
+  if (!actuator.startTime || !actuator.schedule?.duration) return null
+  
+  const startTime = new Date(actuator.startTime).getTime()
+  const durationMs = (
+    (actuator.schedule.duration.hours || 0) * 3600 + 
+    (actuator.schedule.duration.minutes || 0) * 60 + 
+    (actuator.schedule.duration.seconds || 0)
+  ) * 1000
+  
+  return startTime + durationMs
+}
+
+// Calculate when the idle actuator will next run
+const getIdleUntilTime = (actuator) => {
+  if (!actuator.nextScheduledRun) return null
+  
+  if (typeof actuator.nextScheduledRun === 'number') {
+    return actuator.nextScheduledRun
+  } else if (typeof actuator.nextScheduledRun === 'string') {
+    return Date.parse(actuator.nextScheduledRun)
+  }
+  
+  return null
+}
+
+// Status text to match modal display
+const getStatusText = () => {
+  if (mixingCountdown.value > 0) return 'Mixing'
+  if (autoDosingStatus.value === 'mixing') return 'Mixing'
+  if (autoDosingStatus.value === 'dispensing') return 'Dispensing'
+  if (autoDosingStatus.value === 'delay') return 'Delay'
+  if (autoDosingStatus.value === 'checking') return 'Checking EC'
+  if (!autoDosingActive.value) return 'Inactive'
+  if (autoDosingStatus.value === 'waiting') return 'Monitoring'
+  return autoDosingStatus.value ? autoDosingStatus.value.charAt(0).toUpperCase() + autoDosingStatus.value.slice(1) : 'Inactive'
+}
 
 // Lifecycle hooks
 onMounted(async () => {
   try {
-    const { data } = await axios.get(`${API_URL}/actuators/status`);
+    const { data } = await axios.get(`${API_URL}/actuators/status`)
     if (data.success) {
       actuators.value = data.data.map(actuator => ({
         ...actuator,
         icon: getActuatorIcon(actuator.type, actuator.direction),
         remainingTime: actuator.remainingTime || 0
-      }));
-    }
-  } catch (error) {
-    console.error('Error fetching initial actuator status:', error);
-  }
-  
-  connectWebSocket();
-  populateFertilizerPumps();
-  
-  // Check if auto-dosing is already running
-  await initializeAutoDosingState();
-  
-  // Set up a regular check for auto-dosing status to handle potential
-  // disconnections or background process changes
-  const autoDosingMonitor = setInterval(async () => {
-    // Only check if we don't already think auto-dosing is active
-    if (!autoDosingActive.value) {
-      await initializeAutoDosingState();
-    }
-  }, 30000); // Check every 30 seconds
-  
-  // Store for cleanup
-  window.autoDosingMonitor = autoDosingMonitor;
-})
-
-// Update onUnmounted to clean up auto-dosing timers and the new monitor
-onUnmounted(() => {
-  if (ws.value) {
-    ws.value.close();
-  }
-  
-  if (countdownInterval) {
-    clearInterval(countdownInterval);
-  }
-  
-  // Clean up dispensing timer
-  stopDispensingTimer();
-  
-  // Clear auto-mode cleanup interval if it exists
-  if (window.autoModeCleanupId) {
-    clearInterval(window.autoModeCleanupId);
-    window.autoModeCleanupId = null;
-  }
-  
-  // Clean up auto-dosing timers
-  if (nextCheckTimerId.value) {
-    clearInterval(nextCheckTimerId.value);
-  }
-  
-  if (autoStatusRefreshInterval.value) {
-    clearInterval(autoStatusRefreshInterval.value);
-  }
-  
-  // Clear auto-dosing monitor
-  if (window.autoDosingMonitor) {
-    clearInterval(window.autoDosingMonitor);
-    window.autoDosingMonitor = null;
-  }
-  
-  // Clean up popovers
-  if (window.actuatorPopoverList) {
-    window.actuatorPopoverList.forEach(popover => {
-      if (popover && typeof popover.dispose === 'function') {
-        popover.dispose();
-      }
-    });
-    window.actuatorPopoverList = null;
-  }
-  
-  // Clean up combined fertilizer modal
-  if (modalRefs.value.combinedFertilizer) {
-    try {
-      modalRefs.value.combinedFertilizer.dispose();
-    } catch (error) {
-      console.warn('Error disposing combined fertilizer modal:', error);
-    }
-  }
-  // Reset dispensing state
-  dispensingInitiator.value = false;
-});
-
-// Helper functions for UI display
-const getModeIcon = (mode) => {
-  switch (mode) {
-    case 'auto': return 'fas fa-clock';
-    case 'rule': return 'fas fa-robot';
-    default: return 'fas fa-hand';
-  }
-};
-
-const getModeClass = (actuator) => {
-  if (actuator.overrideMode) {
-    return 'rule';
-  }
-  return actuator.mode;
-};
-
-const getNextRunCountdown = (actuator) => {
-  if (!actuator.nextScheduledRun) return 0;
-  const now = Date.now();
-  const nextRun = typeof actuator.nextScheduledRun === 'number' 
-    ? actuator.nextScheduledRun 
-    : Date.parse(actuator.nextScheduledRun);
-  return Math.max(0, Math.floor((nextRun - now) / 1000));
-};
-
-const isScheduledToday = (actuator) => {
-  if (!actuator.schedule || !actuator.schedule.enabled) return false;
-  if (!actuator.schedule.activeDays || actuator.schedule.activeDays.length === 0) return false;
-  const now = new Date();
-  const currentDay = now.toLocaleDateString('en-US', { weekday: 'long' }).toLowerCase();
-  return actuator.schedule.activeDays.includes(currentDay);
-};
-
-const getStatusClass = (actuator) => {
-  if (actuator.type === 'fertilizer-pump' || actuator.type === 'ph-pump') {
-    // For disabled pumps
-    if (actuator.enabled === false || actuator.isActive === false) {
-      return 'status-disabled';
-    }
-    // For active pumps
-    else if (actuator.status === 'active') {
-      return 'status-active';
-    }
-    // For idle but enabled pumps
-    else {
-      return 'status-idle';
-    }
-  }
-  // For other actuator types
-  return `status-${actuator.status}`;
-};
-
-const isPumpActive = (actuator) => {
-  return (actuator.type === 'fertilizer-pump' || actuator.type === 'ph-pump') && 
-         actuator.status === 'active';
-};
-
-// Set default values when switching to auto mode
-watch(() => fertilizerMode.value, (newMode) => {
-  if (newMode === 'auto') {
-    // Default values for auto mode
-    if (autoCheckIntervalHours.value === 0 && 
-        autoCheckIntervalMinutes.value === 0 && 
-        autoCheckIntervalSeconds.value === 0) {
-      autoCheckIntervalMinutes.value = 15;
-    }
-    
-    if (autoDispensingDelayHours.value === 0 && 
-        autoDispensingDelayMinutes.value === 0 && 
-        autoDispensingDelaySeconds.value === 0) {
-      autoDispensingDelaySeconds.value = 5;
-    }
-  }
-});
-
-// Auto-update amount when ratio changes
-watch(() => fertilizerPumps.value, (newPumps) => {
-  newPumps.forEach(pump => {
-    // Update amount if ratio components change
-    watch(() => [pump.fertilizerAmount, pump.waterAmount], () => {
-      // Calculate a reasonable amount based on ratio and water volume
-      if (pump.fertilizerAmount && pump.waterAmount) {
-        // Example calculation: Keep amount proportional to ratio
-        const calculatedAmount = Math.min(100, Math.max(1, 
-          Math.round(5 * (pump.fertilizerAmount / pump.waterAmount))
-        ));
-        // Only update if significantly different to avoid infinite loop
-        if (Math.abs(pump.amount - calculatedAmount) > 1) {
-          pump.amount = calculatedAmount;
-        }
-      }
-    }, { deep: true });
-  });
-}, { deep: true });
-
-// Update the isWaitingForDispensing function to check dispensingInitiator flag
-const isWaitingForDispensing = (actuator) => {
-  // Don't show waiting timer if not dispensing or not a fertilizer pump
-  if (!isDispensingFertilizers.value || actuator.type !== 'fertilizer-pump') {
-    return false;
-  }
-  
-  // Check if the actuator's ID is in the waiting fertilizers list from the backend
-  return waitingFertilizerIds.value.includes(actuator.id);
-};
-
-// Add these variables to the <script setup> section after the existing state variables
-
-// Auto-dosing status tracking
-const autoDosingActive = ref(false)
-const autoDosingStatus = ref(null) // 'waiting', 'checking', 'dispensing', 'delay'
-const autoDosingProgress = ref(0)
-const nextCheckCountdown = ref(0)
-const delayCountdown = ref(0)
-const nextCheckTimerId = ref(null)
-const currentAutoStep = ref(0)
-const totalAutoSteps = ref(0)
-const autoStatusRefreshInterval = ref(null)
-
-// Computed properties for auto-dosing status display
-const autoDosingStatusClass = computed(() => {
-  switch(autoDosingStatus.value) {
-    case 'waiting': return 'status-waiting';
-    case 'checking': return 'status-checking';
-    case 'dispensing': return 'status-dispensing';
-    case 'delay': return 'status-delay';
-    case 'mixing': return 'status-mixing';
-    default: return '';
-  }
-})
-
-const autoDosingStatusText = computed(() => {
-  switch(autoDosingStatus.value) {
-    case 'waiting': return 'Monitoring';
-    case 'checking': return 'Checking EC';
-    case 'dispensing': return 'Dispensing';
-    case 'delay': return 'Delay';
-    case 'mixing': return 'Mixing';
-    default: return 'Inactive';
-  }
-})
-
-// Function to stop auto-dosing
-const stopAutoDosing = async () => {
-  try {
-    if (typeof window.showToast === 'function') {
-      window.showToast('Stopping auto-dosing...', 'info');
-    }
-    
-    await axios.post(`${API_URL}/actuators/fertilizer/auto-dose/stop`);
-    
-    // Reset state variables
-    autoDosingActive.value = false;
-    autoDosingStatus.value = null;
-    
-    // Clear any active timers
-    if (nextCheckTimerId.value) {
-      clearInterval(nextCheckTimerId.value);
-      nextCheckTimerId.value = null;
-    }
-    
-    if (autoStatusRefreshInterval.value) {
-      clearInterval(autoStatusRefreshInterval.value);
-      autoStatusRefreshInterval.value = null;
-    }
-    
-    if (typeof window.showToast === 'function') {
-      window.showToast('Auto-dosing stopped successfully', 'success');
-    }
-  } catch (error) {
-    console.error('Error stopping auto-dosing:', error);
-    if (typeof window.showToast === 'function') {
-      window.showToast('Failed to stop auto-dosing: ' + error.message, 'error');
-    }
-  }
-}
-
-// Function to update auto-dosing status
-const updateAutoDosingStatus = async () => {
-  if (!autoDosingActive.value) return;
-  
-  try {
-    const response = await axios.get(`${API_URL}/actuators/fertilizer/auto-dose/status`);
-    
-    if (response.data.success && response.data.data) {
-      const statusData = response.data.data;
+      }))
       
-      // If auto-dosing is no longer active, reset our state
-      if (!statusData.active) {
-        autoDosingActive.value = false;
-        autoDosingStatus.value = null;
+      // CRITICAL FIX: Restore fertilizer dispensing state from database flags
+      const hasActiveManualDispensing = actuators.value.some(a => a.manualDispensingActive || a.partOfCombinedDispensing)
+      if (hasActiveManualDispensing) {
+        console.log('Restoring fertilizer dispensing state from database')
+        isDispensingFertilizers.value = true
         
-        if (nextCheckTimerId.value) {
-          clearInterval(nextCheckTimerId.value);
-          nextCheckTimerId.value = null;
-        }
-        
-        return;
-      }
-      
-      // Update current EC if available in the status
-      if (statusData.currentEC) {
-        currentEC.value = statusData.currentEC;
-      }
-      
-      // Update target EC if available (in case it was changed on the backend)
-      if (statusData.targetEC) {
-        targetEC.value = statusData.targetEC;
-      }
-      
-      // Calculate progress based on how close current EC is to target
-      if (currentEC.value !== null && statusData.targetEC) {
-        const progressPercentage = Math.min(100, Math.max(0, 
-          (currentEC.value / statusData.targetEC) * 100
-        ));
-        autoDosingProgress.value = progressPercentage;
-      }
-      
-      // Check for mixing phase with improved validation
-      if (statusData.inMixingPhase) {
-        autoDosingStatus.value = 'mixing';
-        
-        // Calculate mixing countdown with validation
-        if (statusData.mixingEndTime) {
-          const now = Date.now();
-          const mixingEnd = new Date(statusData.mixingEndTime).getTime();
-          const calculatedCountdown = Math.max(0, Math.round((mixingEnd - now) / 1000));
-          
-          // Only update if we have a reasonable value
-          if (calculatedCountdown > 0 && calculatedCountdown < 3600) { // Max 1 hour as sanity check
-            mixingCountdown.value = calculatedCountdown;
-          }
-          
-          // Start mixing timer if not already running and we have a valid time
-          if (!mixingTimerId.value && mixingCountdown.value > 0) {
-            console.log(`Starting mixing timer with ${mixingCountdown.value} seconds`);
-            startMixingTimer(mixingCountdown.value);
-          }
-        } else if (statusData.mixingTimeRemaining) {
-          // If we have explicit remaining time but no end time
-          const parsedTime = parseInt(statusData.mixingTimeRemaining);
-          if (!isNaN(parsedTime) && parsedTime > 0) {
-            mixingCountdown.value = parsedTime;
-            if (!mixingTimerId.value) {
-              startMixingTimer(parsedTime);
+        // Restore individual fertilizer states
+        actuators.value.forEach(actuator => {
+          if (actuator.type === 'fertilizer-pump') {
+            if (actuator.manualDispensingActive || actuator.partOfCombinedDispensing) {
+              if (actuator.status === 'active' && actuator.remainingTime > 0) {
+                // This fertilizer is currently dispensing
+                activeFertilizerAmounts.value[actuator.id] = actuator.actualAmount || 0
+                startDispensingTimer(actuator.remainingTime)
+              }
             }
           }
-        }
-      } else {
-        // If not in mixing phase but timer is running, stop it
-        if (autoDosingStatus.value === 'mixing') {
-          stopMixingTimer();
-        }
+        })
         
-        // Determine status based on last check and last dispensing times
-        const now = Date.now();
-        
-        // Detect if we're currently dispensing or in a delay period
-        if (statusData.lastDispensing) {
-          const lastDispenseTime = new Date(statusData.lastDispensing).getTime();
-          const timeSinceDispense = (now - lastDispenseTime) / 1000;
-          
-          if (statusData.recentlyActive && statusData.recentlyActive.length > 0) {
-            // Currently dispensing
-            autoDosingStatus.value = 'dispensing';
-            currentAutoStep.value = statusData.currentStep || 1;
-            totalAutoSteps.value = statusData.totalSteps || statusData.recentlyActive.length;
-          } else if (timeSinceDispense < 60) { // Within a minute of last dispensing
-            // In delay period after dispensing
-            autoDosingStatus.value = 'delay';
-            delayCountdown.value = Math.max(0, statusData.dispensingDelay - timeSinceDispense);
-          } else {
-            // Waiting for next check
-            autoDosingStatus.value = 'waiting';
-          }
-        } else {
-          // Waiting for first check or between checks
-          autoDosingStatus.value = 'waiting';
-        }
+        // Restore combined fertilizer modal state if needed
+        populateFertilizerPumps()
       }
       
-      // Update next check countdown
-      if (statusData.nextCheckTime) {
-        const now = Date.now();
-        const nextCheckTime = new Date(statusData.nextCheckTime).getTime();
-        nextCheckCountdown.value = Math.max(0, Math.round((nextCheckTime - now) / 1000));
-      } else if (statusData.lastCheck && statusData.checkInterval) {
-        const lastCheckTime = new Date(statusData.lastCheck).getTime();
-        const nextCheckTime = lastCheckTime + (statusData.checkInterval * 1000);
-        nextCheckCountdown.value = Math.max(0, Math.round((nextCheckTime - now) / 1000));
+      // Also check fertilizer dispensing status via dedicated API
+      try {
+        const fertilizerStatusResponse = await axios.get(`${API_URL}/actuators/fertilizer-status`)
+        if (fertilizerStatusResponse.data.success) {
+          const { isActive, activeFertilizers, hasActiveFertilizers } = fertilizerStatusResponse.data.data
+          
+          if (isActive || hasActiveFertilizers) {
+            console.log('Fertilizer dispensing is active according to backend')
+            isDispensingFertilizers.value = true
+            
+            // Update individual fertilizer amounts
+            activeFertilizers.forEach(fertilizer => {
+              if (fertilizer.actualAmount) {
+                activeFertilizerAmounts.value[fertilizer.id] = fertilizer.actualAmount
+              }
+            })
+          }
+        }
+      } catch (fertilizerError) {
+        console.warn('Could not check fertilizer dispensing status:', fertilizerError)
       }
     }
   } catch (error) {
-    console.warn('Error updating auto-dosing status:', error);
+    window.showToast('Something went wrong!', 'error')
+  }
+
+  // Initial data will come via WebSocket - removed polling
+  // await fetchLatestSensorReadings() - Now using WebSocket
+  
+  // Set up WebSocket sensor update listener
+  addSensorUpdateListener(handleSensorUpdate)
+  
+  connectWebSocket()
+  populateFertilizerPumps()
+  
+  // CRITICAL FIX: Start local countdown timer for UI updates
+  startLocalCountdown()
+  
+  // Initialize auto-dosing state
+  await initializeAutoDosingState()
+
+  // Enhanced auto-dosing monitor that checks more frequently
+  const autoDosingMonitor = setInterval(async () => {
+    if (!autoDosingActive.value) {
+      await initializeAutoDosingState()
+    } else {
+      // If auto-dosing is active but monitoring stopped, restart it
+      if (!autoStatusRefreshInterval.value) {
+        autoStatusRefreshInterval.value = setInterval(updateAutoDosingStatus, 5000)
+      }
+    }
+  }, 15000) // Check every 15 seconds
+
+  // Store cleanup function
+  onUnmounted(() => {
+    clearInterval(ecUpdateInterval)
+    clearInterval(autoDosingMonitor)
+    stopDispensingTimer()
+    stopMixingTimer()
+    
+    // Clean up sensor update listener
+    removeSensorUpdateListener(handleSensorUpdate)
+    
+    if (nextCheckTimerId.value) {
+      clearInterval(nextCheckTimerId.value)
+    }
+    if (autoStatusRefreshInterval.value) {
+      clearInterval(autoStatusRefreshInterval.value)
+    }
+  })
+})
+
+onUnmounted(() => {
+  if (ws.value) {
+    ws.value.close()
+  }
+  if (countdownInterval) {
+    clearInterval(countdownInterval)
+  }
+  
+  // CRITICAL FIX: Clean up local countdown timer
+  stopLocalCountdown()
+  
+  // Clean up all timers
+  stopDispensingTimer()
+  stopMixingTimer()
+  
+  if (nextCheckTimerId.value) {
+    clearInterval(nextCheckTimerId.value)
+  }
+  if (autoStatusRefreshInterval.value) {
+    clearInterval(autoStatusRefreshInterval.value)
+  }
+  
+  dispensingInitiator.value = false
+})
+
+// Watchers
+watch(() => actuators.value, (newActuators) => {
+  newActuators.forEach(actuator => {
+    if (actuator.type === 'ph-pump' && actuator.status === 'idle') {
+      if (activePhPumpAmounts.value[actuator.id]) {
+        delete activePhPumpAmounts.value[actuator.id]
+      }
+    }
+    if (actuator.type === 'fertilizer-pump' && actuator.status === 'idle') {
+      if (activeFertilizerAmounts.value[actuator.id]) {
+        delete activeFertilizerAmounts.value[actuator.id]
+      }
+    }
+  })
+}, { deep: true })
+
+// CRITICAL FIX: Handle actuator updates from modals
+const handleActuatorUpdate = async (updatedActuator) => {
+  const index = actuators.value.findIndex(a => a.id === updatedActuator.id)
+  if (index !== -1) {
+
+    
+    const wasActive = actuators.value[index].status === 'active'
+    const wasPaused = actuators.value[index].status === 'paused'
+    const nowActive = updatedActuator.status === 'active'
+    const nowPaused = updatedActuator.status === 'paused'
+    
+    // SURGE PROTECTION CHECK: Only when starting a chiller
+    if (updatedActuator.type === 'chiller' && nowActive && !wasActive && !wasPaused) {
+
+      
+      const canStart = await handleChillerActivation(updatedActuator, true)
+      if (!canStart) {
+
+        // Don't update the actuator status if surge protection blocks it
+        return
+      }
+    }
+    
+    // Update the actuator
+    actuators.value[index] = {
+      ...updatedActuator,
+      icon: getActuatorIcon(updatedActuator.type, updatedActuator.direction),
+      remainingTime: Number(updatedActuator.remainingTime) || 0
+    }
+    
+    // Restart countdown timer if status changed to active or resumed from pause
+    if ((nowActive && !wasActive) || (nowActive && wasPaused)) {
+      stopLocalCountdown()
+      startLocalCountdown()
+    }
+    
+    // Force reactivity update
+    actuators.value = [...actuators.value]
   }
 }
-
-// Add this new function to initialize auto-dosing state from backend
-const initializeAutoDosingState = async () => {
-  try {
-    console.log('Checking if auto-dosing is active...');
-    const response = await axios.get(`${API_URL}/actuators/fertilizer/auto-dose/status`);
-    
-    if (response.data.success && response.data.data) {
-      const statusData = response.data.data;
-      
-      // If auto-dosing is active on the backend, update UI state
-      if (statusData.active) {
-        console.log('Auto-dosing is active, restoring UI state');
-        autoDosingActive.value = true;
-        targetEC.value = statusData.targetEC || targetEC.value;
-        
-        if (statusData.currentEC) {
-          currentEC.value = statusData.currentEC;
-        }
-        
-        // Set initial status to waiting (default state)
-        autoDosingStatus.value = 'waiting';
-        
-        // Start the status update interval
-        if (autoStatusRefreshInterval.value) {
-          clearInterval(autoStatusRefreshInterval.value);
-        }
-        autoStatusRefreshInterval.value = setInterval(updateAutoDosingStatus, 5000);
-        
-        // IMPORTANT CHANGE: Don't auto-open modal anymore
-        // Show toast notification instead
-        if (typeof window.showToast === 'function') {
-          window.showToast('Auto-dosing is active. Click Combined Fertilizer to view status.', 'info');
-        }
-        
-        console.log('Auto-dosing UI state restored');
-      }
-    }
-  } catch (error) {
-    console.error('Error checking auto-dosing state:', error);
-  }
-};
-
-// Function to open modal in auto-dosing mode
-const openAutoDosingModal = () => {
-  fertilizerMode.value = 'auto';
-  
-  // Open modal if not already open
-  const modalElement = document.getElementById('combinedFertilizerModal');
-  if (modalElement && !modalElement.classList.contains('show')) {
-    modalRefs.value.combinedFertilizer = new Modal(modalElement);
-    modalRefs.value.combinedFertilizer.show();
-  }
-};
-
-// Add a flag to track if this device initiated the dispensing
-const dispensingInitiator = ref(false);
-
-// Add this computed property after your other computed properties
-const formattedEC = computed(() => {
-  if (currentEC.value === null || currentEC.value === undefined) return 'N/A';
-  
-  // Convert to number to ensure proper handling
-  let ecValue = Number(currentEC.value);
-  
-  // Check if the value needs conversion from μS/cm to mS/cm
-  if (ecValue > 100) {
-    ecValue = ecValue / 1000;
-  }
-  
-  // Return with 2 decimal places
-  return ecValue.toFixed(2) + ' mS/cm';
-});
-
-// Fix the EC gap computation to properly handle unit conversion
-const ecGap = computed(() => {
-  if (currentEC.value === null || targetEC.value === null) return null;
-  
-  // Ensure both values are numbers
-  let current = Number(currentEC.value);
-  const target = Number(targetEC.value);
-  
-  // Convert current EC from μS/cm to mS/cm if needed
-  if (current > 100) {
-    current = current / 1000;
-  }
-  
-  // Calculate the difference (target - current)
-  return target - current;
-});
-
-// Max EC scale for the visual range indicator
-const maxEcScale = computed(() => {
-  // Set scale to 1.5x target EC or at least 5.0
-  return Math.max(5.0, targetEC.value * 1.5);
-});
-
-// Add mixing state variables
-const mixingCountdown = ref(0);
-const mixingTimerId = ref(null);
-
-// Add function to start a mixing countdown timer
-const startMixingTimer = (seconds) => {
-  // Clear any existing timer first
-  stopMixingTimer();
-  
-  // Make sure we have a valid number for the countdown
-  let validSeconds;
-  
-  if (typeof seconds === 'string') {
-    validSeconds = parseInt(seconds, 10);
-  } else if (typeof seconds === 'number') {
-    validSeconds = seconds;
-  } else {
-    validSeconds = 300; // Default 5 minutes
-  }
-  
-  // Apply validation and constraints
-  if (isNaN(validSeconds) || validSeconds < 0) {
-       console.warn(`Invalid mixing time provided (${seconds}), using default`);
-    validSeconds = 300; // Default to 5 minutes if invalid
-   } else {
-    // Cap at 1 hour to prevent unreasonable values
-    validSeconds = Math.min(3600, Math.floor(validSeconds));
-  }
-  
-  console.log(`Starting mixing timer with ${validSeconds} seconds`);
-  
-  mixingCountdown.value = validSeconds;
-  mixingTimerId.value = setInterval(() => {
-    if (mixingCountdown.value <= 0) {
-           stopMixingTimer();
-      // Check auto-dosing status after timer ends
-      updateAutoDosingStatus();
-    } else {
-      mixingCountdown.value -= 1;
-    }
-  }, 1000);
-};
-
-const stopMixingTimer = () => {
-  if (mixingTimerId.value) {
-    clearInterval(mixingTimerId.value);
-    mixingTimerId.value = null;
-  }
-};
-
-// Update onUnmounted to clean up the mixing timer
-onUnmounted(() => {
-  // ...existing cleanup code...
-  
-  stopMixingTimer();
-});
-
-// Add new data structure to track active fertilizer amounts
-const activeFertilizerAmounts = ref({});
-
-// Add function to get active amount for a fertilizer pump
-const getActiveFertilizerAmount = (pumpId) => {
-  // First check from WebSocket tracked amounts
-  if (activeFertilizerAmounts.value[pumpId]) {
-    return activeFertilizerAmounts.value[pumpId];
-  }
-  
-  // Then check from local configuration if in manual mode and this pump is selected
-  if (fertilizerMode.value === 'manual') {
-    const pump = fertilizerPumps.value.find(p => p.id === pumpId && p.selected);
-    if (pump && pump.amount) {
-      return pump.amount;
-    }
-  }
-  
-  // For auto mode, show calculated amount
-  if (fertilizerMode.value === 'auto' && autoDosingActive.value) {
-    const pump = fertilizerPumps.value.find(p => p.id === pumpId && p.selectedAuto);
-    if (pump) {
-      return calculatePumpAmount(pump);
-    }
-  }
-  
-  return null;
-};
-
-
-// Add function to calculate time based on pump flow rate for auto-dosing
-const calculateAutoDispenseTime = (pump) => {
-  // Use a standard auto-dose amount of 5ml for estimation
-  const estimatedAmount = 5.0;
-  
-  if (!pump.flowRate || pump.flowRate <= 0) {
-    return "unknown";
-  }
-  
-  // Calculate time in seconds: amount (ml) / flow rate (ml/min) * 60 seconds
-  const flowRatePerSecond = pump.flowRate / 60;
-  const timeSeconds = Math.max(3, estimatedAmount / flowRatePerSecond);
-  
-  // Format the output based on duration
-  if (timeSeconds < 60) {
-    return `~${Math.ceil(timeSeconds)}s`;
-  } else {
-    const minutes = Math.floor(timeSeconds / 60);
-    const seconds = Math.ceil(timeSeconds % 60);
-    return `~${minutes}m ${seconds}s`;
-  }
-};
-
 </script>
 
 <style scoped>
 /* ======= BASE STYLES ======= */
 .actuators-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+  grid-template-columns: 1fr 1fr;
   gap: 1rem;
   padding: 0.5rem;
 }
@@ -2040,6 +1645,7 @@ const calculateAutoDispenseTime = (pump) => {
   border-radius: 12px;
   border: 1px solid var(--border-color);
   box-shadow: 0 4px 8px rgba(0, 0, 0, 0.1);
+  min-width: 0;
 }
 
 .actuator-content {
@@ -2056,6 +1662,14 @@ const calculateAutoDispenseTime = (pump) => {
   align-items: center;
   gap: 0.75rem;
   margin-bottom: 0.25rem;
+  flex-wrap: wrap;
+}
+
+.actuator-name {
+  flex: 1;
+  min-width: 0;
+  word-wrap: break-word;
+  overflow-wrap: break-word;
 }
 
 /* ======= STATUS INDICATORS ======= */
@@ -2071,6 +1685,7 @@ const calculateAutoDispenseTime = (pump) => {
   justify-content: center;
   color: white;
   font-size: 0.9rem;
+  flex-shrink: 0;
 }
 
 .mode-badge.auto {
@@ -2086,6 +1701,11 @@ const calculateAutoDispenseTime = (pump) => {
   animation: pulse 2s infinite;
 }
 
+.mode-badge.surge-protection {
+  background: #ffc107;
+  color: #856404;
+}
+
 .status-bullet {
   width: 10px;
   height: 10px;
@@ -2093,10 +1713,21 @@ const calculateAutoDispenseTime = (pump) => {
   flex-shrink: 0;
 }
 
-.status-active { background-color: #52b788; }
-.status-idle { background-color: #FFA500; }
-.status-paused { background-color: #4361ee; }
-.status-disabled { background-color: #6c757d; }
+.status-active {
+  background-color: #52b788;
+}
+
+.status-idle {
+  background-color: #FFA500;
+}
+
+.status-paused {
+  background-color: #4361ee;
+}
+
+.status-disabled {
+  background-color: #6c757d;
+}
 
 .status-label {
   font-size: 0.75rem;
@@ -2106,12 +1737,25 @@ const calculateAutoDispenseTime = (pump) => {
   border-radius: 10px;
   margin-left: auto;
   animation: pulse 1.5s infinite;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.status-label.waiting {
+  background-color: #4361ee;
+  animation: pulse 1.5s infinite;
 }
 
 @keyframes pulse {
-  0% { opacity: 0.7; }
-  50% { opacity: 1; }
-  100% { opacity: 0.7; }
+  0% {
+    opacity: 0.7;
+  }
+  50% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0.7;
+  }
 }
 
 /* ======= ICON STYLES ======= */
@@ -2166,238 +1810,17 @@ const calculateAutoDispenseTime = (pump) => {
   font-weight: 500;
 }
 
-/* ======= FERTILIZER ITEMS ======= */
-.fertilizer-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
-  gap: 1rem;
-  margin-top: 1rem;
-}
-
-.fertilizer-item {
-  background: var(--glass-effect, rgba(240, 240, 240, 0.8));
-  border-radius: 12px;
-  overflow: hidden;
-  transition: all 0.3s ease;
-  border: 2px solid transparent;
-}
-
-.fertilizer-item.selected {
-  border-color: #4361ee;
-  box-shadow: 0 4px 8px rgba(67, 97, 238, 0.15);
-  transform: translateY(-2px);
-}
-
-.fertilizer-header {
-  padding: 1rem;
+/* Schedule time display for reduced system processing */
+.schedule-time-display {
   display: flex;
   align-items: center;
-  gap: 0.75rem;
-  cursor: pointer;
-}
-
-.fertilizer-icon {
-  width: 36px;
-  height: 36px;
-  border-radius: 50%;
-  background: rgba(67, 97, 238, 0.1);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: #4361ee;
-  font-size: 1rem;
-}
-
-.fertilizer-item.selected .fertilizer-icon {
-  background: #4361ee;
-  color: white;
-}
-
-.fertilizer-type {
-  font-weight: 600;
-  flex: 1;
-}
-
-.fertilizer-details {
-  padding: 0 1rem 1rem;
-  position: relative;
-  border-top: 1px dashed var(--border-color);
-  margin-top: 0.5rem;
-  padding-top: 1rem;
-}
-
-/* ======= DOSING CONTROLS ======= */
-.dose-control label {
-  display: block;
-  font-size: 0.85rem;
-  color: var(--text-color-secondary);
-  margin-bottom: 0.5rem;
-}
-
-.dose-input-group {
-  display: flex;
-  align-items: center;
-  height: 38px;
-}
-
-.dose-input {
-  width: 60px;
-  height: 38px;
-  text-align: center;
-  border: 1px solid var(--border-color);
-  border-radius: 0;
-  font-weight: 600;
-}
-
-.dose-input:focus {
-  outline: none;
-  border-color: #4361ee;
-}
-
-.dose-btn {
-  width: 38px;
-  height: 38px;
-  background: var(--bg-muted, #f0f0f0);
-  border: 1px solid var(--border-color);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-weight: 600;
-  font-size: 1.2rem;
-  cursor: pointer;
-  user-select: none;
-}
-
-.dose-btn.minus {
-  border-radius: 6px 0 0 6px;
-  border-right: none;
-}
-
-.dose-btn.plus {
-  border-radius: 0 6px 6px 0;
-  border-left: none;
-}
-
-.dose-btn:hover {
-  background: #4361ee;
-  color: white;
-}
-
-/* ======= RATIO CONTROLS ======= */
-.ratio-control label {
-  display: block;
-  font-size: 0.85rem;
-  color: var(--text-color-secondary);
-  margin-bottom: 0.5rem;
-}
-
-.ratio-input-group {
-  display: flex;
-  align-items: center;
-  margin-bottom: 0.25rem;
-}
-
-.ratio-input-group .form-control {
-  flex: 1;
-  text-align: center;
-  font-weight: 500;
-}
-
-.ratio-divider {
-  background: var(--glass-effect);
-  padding: 0.25rem 0.5rem;
-  border-radius: 4px;
-  color: var(--text-color-secondary);
-  font-size: 0.8rem;
-}
-
-.ratio-per {
-  font-weight: 500;
-  color: var(--text-color-secondary);
-}
-
-/* ======= EC IMPACT ======= */
-.ec-impact {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
+  gap: 0.5rem;
   font-size: 0.85rem;
 }
 
-.impact-label {
-  color: var(--text-color-secondary);
-}
-
-.impact-value {
+.schedule-time-display .timer-value {
+  color: var(--primary-color, #4361ee);
   font-weight: 600;
-  color: #4361ee;
-  background: rgba(67, 97, 238, 0.1);
-  padding: 0.2rem 0.5rem;
-  border-radius: 4px;
-}
-
-/* ======= TOGGLES & BADGES ======= */
-.toggle-switch {
-  position: relative;
-  width: 46px;
-  height: 24px;
-}
-
-.toggle-switch input {
-  opacity: 0;
-  width: 0;
-  height: 0;
-}
-
-.toggle-slider {
-  position: absolute;
-  cursor: pointer;
-  top: 0;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  background-color: var(--text-color-secondary);
-  transition: .4s;
-  border-radius: 34px;
-}
-
-.toggle-slider:before {
-  position: absolute;
-  content: "";
-  height: 18px;
-  width: 18px;
-  left: 3px;
-  bottom: 3px;
-  background-color: white;
-  transition: .4s;
-  border-radius: 50%;
-}
-
-input:checked + .toggle-slider {
-  background-color: #4361ee;
-}
-
-input:checked + .toggle-slider:before {
-  transform: translateX(22px);
-}
-
-.sequence-number {
-  position: absolute;
-  top: 0.5rem;
-  right: 0.5rem;
-}
-
-.sequence-badge {
-  background-color: #4361ee;
-  color: white;
-  font-weight: 600;
-  border-radius: 50%;
-  width: 24px;
-  height: 24px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 0.75rem;
 }
 
 /* ======= MODAL STYLES ======= */
@@ -2477,10 +1900,26 @@ input:checked + .toggle-slider:before {
   flex-shrink: 0;
 }
 
-.legend-dot.status-active { background-color: #52b788; }
-.legend-dot.status-idle { background-color: #FFA500; }
-.legend-dot.status-paused { background-color: #4361ee; }
-.legend-dot.status-disabled { background-color: #6c757d; }
+.legend-dot.status-active {
+  background-color: #52b788;
+}
+
+.legend-dot.status-idle {
+  background-color: #FFA500;
+}
+
+.legend-dot.status-paused {
+  background-color: #4361ee;
+}
+
+.legend-dot.status-disabled {
+  background-color: #6c757d;
+}
+
+.legend-dot.surge-protection-active {
+  background-color: #ffc107;
+  border-color: #e0a800;
+}
 
 .legend-description {
   color: var(--text-muted);
@@ -2488,209 +1927,41 @@ input:checked + .toggle-slider:before {
   margin-top: 0.25rem;
 }
 
-/* ======= DISPLAYS & INDICATORS ======= */
-.water-level-display, .ec-level-display {
-  padding: 0.5rem 1rem;
-  background: var(--glass-effect);
-  border-radius: 8px;
-  display: flex;
-  align-items: center;
-  font-weight: 500;
-  color: var(--text-color);
-}
-
-.water-level-display i, .ec-level-display i {
-  color: #4361ee;
-  font-size: 1.2rem;
-}
-
-.water-volume, .ec-value {
-  font-size: 1.1rem;
-}
-
-.help-icon {
+/* ======= INTERACTIVE ELEMENTS ======= */
+.clickable {
   cursor: pointer;
-  color: var(--text-muted);
-  font-size: 1.2rem;
-  transition: color 0.3s ease;
-  margin-left: 0.5rem;
+  transition: all 0.3s ease;
 }
 
-.help-icon:hover {
-  color: var(--accent-color);
-  transform: scale(1.1);
+.clickable:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 6px 12px rgba(0, 0, 0, 0.15);
 }
 
-.dispensing-order {
-  color: var(--text-color-secondary);
-  font-size: 0.85rem;
-  padding: 0.5rem;
-  background: var(--glass-effect);
-  border-radius: 6px;
+.disabled {
+  opacity: 0.6;
+  cursor: not-allowed !important;
 }
 
-.alert-info {
-  background: var(--glass-effect);
-  border-left: 4px solid var(--accent-color);
-  color: var(--text-color);
-  padding: 0.75rem 1rem;
-  margin-bottom: 1rem;
+.disabled:hover {
+  transform: none;
+  box-shadow: 0 4px 8px rgba(0, 0, 0, 0.1);
 }
 
-.alert-info strong {
-  color: var(--accent-color);
-  font-size: 1.1em;
+/* ======= SPECIAL STATES ======= */
+.rule-controlled {
+  border-color: #6c757d;
+  background: rgba(108, 117, 125, 0.05);
 }
 
-/* ======= RESPONSIVE STYLES ======= */
-@media (max-width: 768px) {
-  .actuators-grid,
-  .fertilizer-grid {
-    grid-template-columns: 1fr;
-    gap: 0.75rem;
-  }
-  
-  .actuator-content {
-    padding: 0.75rem;
-  }
-  
-  .timer-display {
-    font-size: 0.8rem;
-    padding: 0.2rem 0.5rem;
-  }
-  
-  .dose-input {
-    width: 50px;
-  }
+.surge-protection-active {
+  border-color: #ffc107;
+  background: rgba(255, 193, 7, 0.05);
 }
 
-@media (max-width: 576px) {
-  .ratio-input-group {
-    flex-wrap: wrap;
-  }
-  
-  .ratio-input-group .form-control {
-    min-width: 70px;
-  }
-}
-
-/* Styles for auto-dosing status display */
-.auto-dosing-status {
-  background: var(--glass-effect, rgba(240, 240, 240, 0.8));
-  border-radius: 12px;
-  padding: 1rem;
-  border: 1px solid var(--border-color);
-  box-shadow: 0 4px 8px rgba(0, 0, 0, 0.05);
-}
-
-.status-title {
-  margin-bottom: 0.75rem;
-  font-weight: 600;
-}
-
-.status-badge {
-  font-size: 0.8rem;
-  padding: 0.2rem 0.75rem;
-  border-radius: 1rem;
-  font-weight: 500;
-}
-
-.status-waiting {
-  background-color: #4361ee;
-  color: white;
-}
-
-.status-checking {
-  background-color: #4cc9f0;
-  color: white;
-}
-
-.status-dispensing {
-  background-color: #52b788;
-  color: white;
-}
-
-.status-delay {
-  background-color: #ff9e00;
-  color: white;
-}
-
-.auto-status-details .alert {
-  margin-bottom: 0;
-}
-
-:deep(.dark-mode) .auto-dosing-status {
-  background: rgba(255, 255, 255, 0.05);
-}
-
-:deep(.dark-mode) .status-badge {
-  color: #1a1a2e;
-}
-
-:deep(.dark-mode) .status-waiting {
-  background-color: #90e0ef;
-}
-
-:deep(.dark-mode) .status-checking {
-  background-color: #48cae4;
-}
-
-:deep(.dark-mode) .status-dispensing {
-  background-color: #52b788;
-}
-
-:deep(.dark-mode) .status-delay {
-  background-color: #fca311;
-}
-
-/* ======= EMERGENCY CONTROLS ======= */
-.emergency-controls {
-  margin-top: 1rem;
-}
-
-.emergency-buttons {
-  display: flex;
-  align-items: center;
-}
-
-.emergency-buttons .btn {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  white-space: nowrap;
-}
-
-.alert {
-  margin-bottom: 0;
-  padding: 0.75rem;
-  border-radius: 8px;
-}
-
-.alert-warning {
-  border-left: 4px solid #ffc107;
-}
-
-/* Additional responsive styling for emergency controls */
-@media (max-width: 576px) {
-  .emergency-controls .alert {
-    flex-direction: column;
-  }
-  
-  .emergency-buttons {
-    margin-top: 0.5rem;
-    width: 100%;
-    justify-content: flex-end;
-  }
-}
-
-/* Add this to the <style> section */
 .dispensing-disabled {
   opacity: 0.7;
   pointer-events: none;
-}
-
-.dispensing-disabled .actuator-content {
-  cursor: not-allowed !important;
 }
 
 .dispensing-disabled::after {
@@ -2705,133 +1976,11 @@ input:checked + .toggle-slider:before {
   z-index: 1;
 }
 
-.dispensing-disabled .status-bullet {
-  position: relative;
-  z-index: 2;
-}
-
-:deep(.dark-mode) .dispensing-disabled::after {
-  background: rgba(255, 255, 255, 0.05);
-}
-
-/* Add a class for waiting fertilizer styling without timer */
 .waiting-fertilizer {
   background-color: rgba(67, 97, 238, 0.05);
 }
 
-.status-label.waiting {
-  background-color: #4361ee;
-  animation: pulse 1.5s infinite;
-}
-
-/* EC Range Indicator Styles */
-.ec-range-indicator {
-  margin: 1rem 0;
-  padding: 0.5rem;
-}
-
-.range-bar {
-  height: 24px;
-  background-color: #f0f0f0;
-  border-radius: 12px;
-  position: relative;
-  margin-bottom: 0.75rem;
-}
-
-.target-range {
-  position: absolute;
-  height: 100%;
-  background-color: rgba(82, 183, 136, 0.3);
-  border: 1px solid #52b788;
-  top: 0;
-  border-radius: 12px;
-  z-index: 1;
-}
-
-.current-marker {
-  position: absolute;
-  width: 12px;
-  height: 24px;
-  background-color: #4361ee;
-  border-radius: 2px;
-  top: 0;
-  transform: translateX(-50%);
-  z-index: 2;
-  transition: left 0.5s ease;
-}
-
-.current-marker.too-low {
-  background-color: #dc3545;
-}
-
-.current-marker.too-high {
-  background-color: #ffc107;
-}
-
-.current-marker.in-range {
-  background-color: #52b788;
-}
-
-.scale-markers {
-  position: absolute;
-  width: 100%;
-  height: 100%;
-  top: 0;
-  left: 0;
-}
-
-.scale-mark {
-  position: absolute;
-  height: 8px;
-  width: 1px;
-  background-color: #aaa;
-  bottom: 0;
-  transform: translateX(-50%);
-}
-
-.mark-value {
-  position: absolute;
-  bottom: -18px;
-  transform: translateX(-50%);
-  font-size: 0.7rem;
-  color: #666;
-}
-
-.range-labels {
-  display: flex;
-  justify-content: space-between;
-  font-size: 0.8rem;
-  color: #666;
-}
-
-.range-label.target {
-  color: #52b788;
-  font-weight: bold;
-}
-
-.range-label.low {
-  color: #dc3545;
-}
-
-.range-label.high {
-  color: #ffc107;
-}
-
-/* Dark mode support */
-:deep(.dark-mode) .range-bar {
-  background-color: #2c2c2c;
-}
-
-:deep(.dark-mode) .target-range {
-  background-color: rgba(82, 183, 136, 0.2);
-}
-
-:deep(.dark-mode) .mark-value,
-:deep(.dark-mode) .range-labels {
-  color: #aaa;
-}
-
-/* Add styles for dose amount display */
+/* ======= DOSE AMOUNT DISPLAY ======= */
 .dose-amount {
   background-color: #e0f2f1;
   color: #00796b;
@@ -2841,6 +1990,7 @@ input:checked + .toggle-slider:before {
   font-weight: 600;
   margin-left: 8px;
   border: 1px solid #b2dfdb;
+  white-space: nowrap;
 }
 
 :deep(.dark-mode) .dose-amount {
@@ -2849,32 +1999,463 @@ input:checked + .toggle-slider:before {
   border-color: #00796b;
 }
 
-/* Add styling for the auto-dose info box */
-.auto-dose-info {
-  background-color: rgba(67, 97, 238, 0.1);
-  border-radius: 6px;
+/* ======= RULE CONTROL MESSAGE ======= */
+.rule-control-message {
+  margin-top: 0.5rem;
   padding: 0.5rem;
-  font-size: 0.85rem;
+  background: rgba(108, 117, 125, 0.1);
+  border-radius: 6px;
+  border: 1px solid rgba(108, 117, 125, 0.2);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.rule-info {
+  display: flex;
+  align-items: center;
   color: var(--text-color-secondary);
+  font-size: 0.85rem;
+  flex: 1;
+  min-width: 0;
+}
+
+.rule-info i {
+  color: #6c757d;
+  font-size: 0.9rem;
+}
+
+.btn-force-stop {
+  background: #dc3545;
+  border: 1px solid #dc3545;
+  color: white;
+  padding: 0.25rem 0.5rem;
+  font-size: 0.75rem;
+  font-weight: 500;
+  border-radius: 4px;
+  transition: all 0.2s ease;
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.btn-force-stop:hover:not(:disabled) {
+  background: #c82333;
+  border-color: #bd2130;
+  color: white;
+  transform: translateY(-1px);
+  box-shadow: 0 2px 4px rgba(220, 53, 69, 0.3);
+}
+
+.btn-force-stop:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+  transform: none;
+  box-shadow: none;
+}
+
+/* ======= SURGE PROTECTION ======= */
+.chiller-surge-warning {
+  position: fixed;
+  top: 20px;
+  right: 20px;
+  z-index: 1050;
+  max-width: 400px;
+  animation: slideInRight 0.3s ease;
+}
+
+@keyframes slideInRight {
+  from {
+    transform: translateX(100%);
+    opacity: 0;
+  }
+  to {
+    transform: translateX(0);
+    opacity: 1;
+  }
+}
+
+.surge-stop-btn {
+  position: absolute;
+  top: 0.5rem;
+  left: 0.5rem;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: #dc3545;
+  border: 2px solid white;
+  color: white;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.8rem;
+  cursor: pointer;
+  transition: all 0.3s ease;
+  z-index: 10;
+  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.2);
+  animation: surgeBtnFadeIn 0.3s ease, surgeBtnPulse 2s infinite 1s;
+}
+
+.surge-stop-btn:hover {
+  background: #c82333;
+  transform: scale(1.1);
+  box-shadow: 0 4px 8px rgba(220, 53, 69, 0.3);
+}
+
+.surge-stop-btn:active {
+  transform: scale(0.95);
+}
+
+@keyframes surgeBtnFadeIn {
+  from {
+    opacity: 0;
+    transform: scale(0.5);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes surgeBtnPulse {
+  0%, 100% {
+    box-shadow: 0 2px 4px rgba(0, 0, 0, 0.2);
+  }
+  50% {
+    box-shadow: 0 2px 4px rgba(0, 0, 0, 0.2), 0 0 0 4px rgba(220, 53, 69, 0.3);
+  }
+}
+
+.surge-protection-active .mode-badge {
+  right: 0.5rem;
+  left: auto;
+}
+
+/* ======= HEADER STYLES ======= */
+.card-header {
+  padding: 1rem 1.5rem;
+}
+
+.card-header h5 {
+  font-size: 1.25rem;
+  font-weight: 600;
+  margin: 0;
   display: flex;
   align-items: center;
 }
 
-.auto-dose-info i {
-  color: #4361ee;
-  font-size: 1rem;
+.status-help .btn {
+  padding: 0.25rem 0.5rem;
+  color: white;
+  border-color: rgba(255, 255, 255, 0.3);
+  background: rgba(255, 255, 255, 0.1);
+  transition: all 0.2s ease;
 }
 
-:deep(.dark-mode) .auto-dose-info {
-  background-color: rgba(67, 97, 238, 0.15);
+.status-help .btn:hover {
+  background: rgba(255, 255, 255, 0.2);
+  border-color: rgba(255, 255, 255, 0.5);
+  color: white;
 }
 
-/* Add enhanced styles for the gap display */
-.gap-display {
-  padding: 2px 8px;
-  border-radius: 12px;
-  font-size: 0.8rem;
-  font-weight: 500;
+/* ======= RESPONSIVE STYLES ======= */
+@media (max-width: 992px) {
+  .actuators-grid {
+    gap: 0.875rem;
+  }
+  
+  .actuator-content {
+    padding: 0.875rem;
+  }
+  
+  .actuator-header {
+    gap: 0.625rem;
+  }
+  
+  .actuator-name {
+    font-size: 0.9rem;
+    line-height: 1.2;
+  }
+  
+  .mode-badge {
+    width: 30px;
+    height: 30px;
+    font-size: 0.85rem;
+  }
+  
+  .actuator-icon {
+    font-size: 1.3rem;
+    width: 26px;
+  }
 }
 
+@media (max-width: 768px) {
+  .actuators-grid {
+    gap: 0.75rem;
+  }
+  
+  .actuator-content {
+    padding: 0.75rem;
+    min-height: 75px;
+  }
+  
+  .actuator-header {
+    gap: 0.5rem;
+    margin-bottom: 0.375rem;
+  }
+  
+  .actuator-name {
+    font-size: 0.85rem;
+    line-height: 1.1;
+  }
+  
+  .mode-badge {
+    width: 28px;
+    height: 28px;
+    font-size: 0.8rem;
+    top: 0.375rem;
+    right: 0.375rem;
+  }
+  
+  .actuator-icon {
+    font-size: 1.2rem;
+    width: 24px;
+  }
+  
+  .timer-display {
+    font-size: 0.75rem;
+    padding: 0.2rem 0.5rem;
+    gap: 0.25rem;
+    margin-top: 0.375rem;
+  }
+  
+  .dose-amount {
+    font-size: 0.7rem;
+    padding: 1px 6px;
+    margin-left: 6px;
+  }
+  
+  .status-label {
+    font-size: 0.7rem;
+    padding: 1px 4px;
+  }
+  
+  .rule-control-message {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.75rem;
+  }
+  
+  .rule-info {
+    justify-content: center;
+    text-align: center;
+  }
+  
+  .btn-force-stop {
+    align-self: center;
+    min-width: 120px;
+    justify-content: center;
+  }
+  
+  .chiller-surge-warning {
+    top: 10px;
+    right: 10px;
+    left: 10px;
+    max-width: none;
+  }
+}
+
+@media (max-width: 576px) {
+  .actuators-grid {
+    gap: 0.625rem;
+    padding: 0.375rem;
+  }
+  
+  .actuator-content {
+    padding: 0.625rem;
+    min-height: 70px;
+  }
+  
+  .actuator-header {
+    gap: 0.375rem;
+    margin-bottom: 0.25rem;
+  }
+  
+  .actuator-name {
+    font-size: 0.8rem;
+    line-height: 1;
+  }
+  
+  .mode-badge {
+    width: 24px;
+    height: 24px;
+    font-size: 0.7rem;
+    top: 0.25rem;
+    right: 0.25rem;
+  }
+  
+  .actuator-icon {
+    font-size: 1rem;
+    width: 20px;
+  }
+  
+  .timer-display {
+    font-size: 0.7rem;
+    padding: 0.15rem 0.4rem;
+    margin-top: 0.25rem;
+  }
+  
+  .timer-label,
+  .timer-value {
+    font-size: 0.65rem;
+  }
+  
+  .dose-amount {
+    font-size: 0.65rem;
+    padding: 1px 4px;
+    margin-left: 4px;
+  }
+  
+  .status-label {
+    font-size: 0.65rem;
+    padding: 1px 3px;
+  }
+  
+  .rule-control-message {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.75rem;
+  }
+  
+  .rule-info {
+    justify-content: center;
+    text-align: center;
+  }
+  
+  .btn-force-stop {
+    align-self: center;
+    min-width: 120px;
+    justify-content: center;
+  }
+  
+  .chiller-surge-warning {
+    top: 10px;
+    right: 10px;
+    left: 10px;
+    max-width: none;
+  }
+}
+
+@media (max-width: 480px) {
+  .actuators-grid {
+    gap: 0.5rem;
+    padding: 0.25rem;
+  }
+  
+  .actuator-content {
+    padding: 0.5rem;
+    min-height: 65px;
+  }
+  
+  .actuator-header {
+    gap: 0.25rem;
+    margin-bottom: 0.2rem;
+  }
+  
+  .actuator-name {
+    font-size: 0.75rem;
+    line-height: 0.95;
+  }
+  
+  .mode-badge {
+    width: 20px;
+    height: 20px;
+    font-size: 0.6rem;
+    top: 0.2rem;
+    right: 0.2rem;
+  }
+  
+  .actuator-icon {
+    font-size: 0.9rem;
+    width: 18px;
+  }
+  
+  .timer-display {
+    font-size: 0.65rem;
+    padding: 0.1rem 0.3rem;
+    margin-top: 0.2rem;
+  }
+  
+  .timer-label,
+  .timer-value {
+    font-size: 0.6rem;
+  }
+  
+  .dose-amount {
+    font-size: 0.6rem;
+    padding: 1px 3px;
+    margin-left: 3px;
+  }
+  
+  .status-label {
+    font-size: 0.6rem;
+    padding: 1px 2px;
+  }
+  
+  .surge-stop-btn {
+    width: 22px;
+    height: 22px;
+    font-size: 0.65rem;
+    top: 0.2rem;
+    left: 0.2rem;
+  }
+  
+  .surge-protection-active .mode-badge {
+    right: 0.2rem;
+  }
+}
+
+/* ======= DARK MODE SUPPORT ======= */
+:deep(.dark-mode) .dispensing-disabled::after {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+:deep(.dark-mode) .rule-control-message {
+  background: rgba(108, 117, 125, 0.15);
+  border-color: rgba(108, 117, 125, 0.3);
+}
+
+:deep(.dark-mode) .rule-info {
+  color: var(--text-color-secondary-dark);
+}
+
+:deep(.dark-mode) .rule-info i {
+  color: #adb5bd;
+}
+
+:deep(.dark-mode) .surge-stop-btn {
+  border-color: rgba(255, 255, 255, 0.8);
+  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.4);
+}
+
+:deep(.dark-mode) .surge-stop-btn:hover {
+  box-shadow: 0 4px 8px rgba(220, 53, 69, 0.4);
+}
+
+@keyframes surgeBtnPulseDark {
+  0%, 100% {
+    box-shadow: 0 2px 4px rgba(0, 0, 0, 0.4);
+  }
+  50% {
+    box-shadow: 0 2px 4px rgba(0, 0, 0, 0.4), 0 0 0 4px rgba(220, 53, 69, 0.4);
+  }
+}
+
+:deep(.dark-mode) .surge-stop-btn {
+  animation: surgeBtnFadeIn 0.3s ease, surgeBtnPulseDark 2s infinite 1s;
+}
 </style>
