@@ -11,6 +11,8 @@
 #include <Adafruit_ADS1X15.h>
 #include <math.h>
 #include <HardwareSerial.h>
+#include <WebSocketsClient.h>
+#include <LiquidCrystal_I2C.h>
 // ----- PIN DEFINITIONS -----
 #define TRIG_PIN 5     // Ultrasonic trigger
 #define ECHO_PIN 18    // Ultrasonic echo
@@ -33,12 +35,15 @@ HardwareSerial sim900(2);
 // ----- SAVED SETTINGS -----
 String cfgSSID, cfgPass;
 String cfgAPI;
+String cfgWebSocketURL;
 int cfgPort;
 
 // ----- SENSOR OBJECTS -----
 OneWire oneWire(ONE_WIRE_BUS);
 DallasTemperature sensors(&oneWire);
 Adafruit_ADS1115 ads;
+WebSocketsClient webSocket;
+LiquidCrystal_I2C lcd(0x27, 20, 4);
 
 unsigned long lastSMSCheck = 0;
 bool smsBufferProcessing = false;
@@ -104,11 +109,21 @@ String ecCalibCheckEndpoint;
 String ecCalibParamsEndpoint;
 
 // Timing Configuration
-const unsigned long sendInterval = 2000;
+unsigned long sendInterval = 2000; // Now configurable via web interface
 const unsigned long calibrationCheckInterval = 3000;
 const unsigned long fastStabilizationTime = 30000;
 const unsigned long maxCalibrationTime = 180000;
 const unsigned long statusUpdateInterval = 2000;
+
+// Manual calibration flags
+bool manualPhCalibActive = false;
+bool manualEcCalibActive = false;
+String manualCalibType = ""; // "ph" or "ec"
+String manualCalibPoint = ""; // "low", "mid", "high"
+
+// Water level calibration
+float waterLevelEmpty = 50.0;  // Empty level in cm
+float waterLevelFull = 5.0;    // Full level in cm
 
 // Calibration State
 bool phCalibrationInProgress = false;
@@ -139,6 +154,16 @@ unsigned long lastCalibrationCheckTime = 0;
 unsigned long phLastStatusTime = 0;
 unsigned long ecLastStatusTime = 0;
 
+// ----- LCD DISPLAY VARIABLES -----
+float displayWaterTemp = 0.0;
+float displayWaterLevel = 0.0;
+float displayAirTemp = 0.0;
+float displayHumidity = 0.0;
+float displayPh = 0.0;
+float displayEc = 0.0;
+unsigned long lastDisplayUpdate = 0;
+const unsigned long displayUpdateInterval = 1000;
+
 // ----- ASYNC WEB SERVER MUTEX -----
 SemaphoreHandle_t webMutex;
 
@@ -155,6 +180,12 @@ void completePHCalibration();
 void completeECCalibration();
 void sendCalibrationResult(String sensorType, bool success, String message);
 void resetCalibrationState(String sensorType);
+
+// ----- WEBSOCKET AND LCD FUNCTION DECLARATIONS -----
+void webSocketEvent(WStype_t type, uint8_t * payload, size_t length);
+void initWebSocket();
+void updateDisplay();
+void initLCD();
 
 // ─── SENSOR READ FUNCTIONS ────────────────────────────────────────────
 // DS18B20 Water Temp
@@ -197,6 +228,18 @@ float readWaterLevel()
 
     return distance;
 }
+
+// Water level percentage calculation
+float getWaterLevelPercentage() {
+    float level = readWaterLevel();
+    if (level <= 0) return 0.0;
+    
+    // Convert distance to percentage (inverted: closer = higher percentage)
+    float percentage = 100.0 - ((level - waterLevelEmpty) / (waterLevelFull - waterLevelEmpty)) * 100.0;
+    percentage = constrain(percentage, 0.0, 100.0);
+    return percentage;
+}
+
 // CALIBRATED pH and EC Functions
 float readAverageVoltage(int channel, int samples)
 {
@@ -1238,7 +1281,7 @@ bool areReadingsStable(String sensorType, float voltage)
 
     float avgVoltage = sum / 5.0;
     float variation = max_v - min_v;
-    float stabilityThreshold = 0.008; // 8mV threshold
+    float stabilityThreshold = 0.05; // 50mV threshold
 
     bool isStable = variation < stabilityThreshold;
 
@@ -1583,6 +1626,7 @@ String getCurrentReadingsJson()
         doc["ec"]["voltage"] = ecVoltage;
         doc["ec"]["calibrated"] = ecIsCalibrated;
         doc["waterLevel"] = lvl >= 0 ? lvl : -1;
+        doc["waterLevelPercent"] = lvl >= 0 ? getWaterLevelPercentage() : -1;
         doc["phCalibrating"] = phCalibrationInProgress;
         doc["ecCalibrating"] = ecCalibrationInProgress;
 
@@ -1620,7 +1664,11 @@ String getCurrentReadingsJson()
         // Add configuration data
         doc["config"]["ssid"] = cfgSSID;
         doc["config"]["api"] = cfgAPI;
+        doc["config"]["wsurl"] = cfgWebSocketURL;
         doc["config"]["port"] = cfgPort;
+        doc["config"]["sendInterval"] = sendInterval / 1000; // Convert back to seconds for display
+        doc["config"]["waterLevelEmpty"] = waterLevelEmpty;  // Add empty level
+        doc["config"]["waterLevelFull"] = waterLevelFull;    // Add full level
 
         String jsonString;
         serializeJson(doc, jsonString);
@@ -1660,11 +1708,13 @@ String buildMainHTML()
     html += "<h1>🌱 ESP32 Sensor Module</h1>";
     html += "<div id='readings'></div>";
     html += "<div id='calibration-status'></div>";
+    html += "<div id='manual-calibration'></div>";
     html += "<div id='config-form'></div>";
 
     html += "<script>"
-            "let lastUpdate = 0;"
+              "let lastUpdate = 0;"
             "let currentData = {};"
+            "let userIsTyping = false;"  // Add this flag
             "function updateReadings(){"
             "  fetch('/api/readings')"
             "    .then(r => r.json())"
@@ -1672,6 +1722,10 @@ String buildMainHTML()
             "      currentData = data;"
             "      document.getElementById('readings').innerHTML = buildReadingsHTML(data);"
             "      document.getElementById('calibration-status').innerHTML = buildCalibrationHTML(data);"
+            "      if (!userIsTyping) {"  // Only update if user is not typing
+            "        document.getElementById('manual-calibration').innerHTML = buildManualCalibrationHTML();"
+            "        setupInputListeners();"  // Re-attach event listeners
+            "      }"
             "      if(!data.phCalibrating && !data.ecCalibrating && lastUpdate === 0){"
             "        document.getElementById('config-form').innerHTML = buildConfigHTML(data);"
             "        lastUpdate = 1;"
@@ -1679,6 +1733,26 @@ String buildMainHTML()
             "    })"
             "    .catch(e => console.error('Update failed:', e));"
             "}"
+
+             "function setupInputListeners() {"
+            "  const inputs = document.querySelectorAll('#manual-calibration input, #manual-calibration select');"
+            "  inputs.forEach(input => {"
+            "    input.addEventListener('focus', () => {"
+            "      userIsTyping = true;"
+            "      console.log('User started typing in:', input.id);"
+            "    });"
+            "    input.addEventListener('blur', () => {"
+            "      setTimeout(() => {"
+            "        userIsTyping = false;"
+            "        console.log('User finished typing in:', input.id);"
+            "      }, 1000);"  // 1 second delay after blur
+            "    });"
+            "    input.addEventListener('input', () => {"
+            "      userIsTyping = true;"
+            "    });"
+            "  });"
+            "}"
+
 
             "function buildReadingsHTML(data){"
             "  let html = '<h2>📊 Live Sensor Readings</h2><div class=\"grid\">';"
@@ -1733,6 +1807,9 @@ String buildMainHTML()
             "  html += '<div class=\"sensor\">';"
             "  html += '<strong>💧 Water Level</strong><br>';"
             "  html += '<span class=\"value\">' + (data.waterLevel >= 0 ? data.waterLevel.toFixed(1) + ' cm' : 'Error') + '</span>';"
+            "  if (data.waterLevelPercent >= 0) {"
+            "    html += '<br><span class=\"small\">Level: ' + data.waterLevelPercent.toFixed(1) + '%</span>';"
+            "  }"
             "  html += '</div>';"
 
             "  html += '</div>';"
@@ -1774,12 +1851,154 @@ String buildMainHTML()
             "  html += '<input name=\"api\" required placeholder=\"192.168.1.100 or domain.com\" value=\"' + (data.config.api || 'Not Set') + '\">';"
             "  html += '<label><strong>API Port:</strong></label>';"
             "  html += '<input name=\"port\" type=\"number\" required value=\"' + (data.config.port || 5000) + '\">';"
+            "  html += '<label><strong>WebSocket URL (Optional):</strong></label>';"
+            "  html += '<input name=\"wsurl\" placeholder=\"ws://192.168.1.100:5000/ws or leave empty to use API settings\" value=\"' + (data.config.wsurl || '') + '\">';"
             "  html += '<button type=\"submit\">💾 Save Configuration & Reboot</button>';"
             "  html += '</form></div>';"
             "  return html;"
             "}"
 
+                  "function buildManualCalibrationHTML(){"
+            "  let html = '<h2>🔧 Manual Calibration Controls</h2>';"
+            "  html += '<div class=\"sensor\">';"
+            "  "
+            "  html += '<div style=\"margin-bottom: 20px;\">';"
+            "  html += '<label><strong>Calibration Point:</strong></label>';"
+            "  html += '<select id=\"calibPoint\" style=\"width: 100%; padding: 8px; margin-bottom: 10px;\">';"
+            "  html += '<option value=\"low\">Low Point</option>';"
+            "  html += '<option value=\"mid\">Mid Point</option>';"
+            "  html += '<option value=\"high\">High Point</option>';"
+            "  html += '</select>';"
+            "  html += '<label><strong>Calibration Point Value:</strong></label>';"
+            "  html += '<input type=\"number\" id=\"calibValue\" step=\"0.01\" style=\"width: 100%; padding: 8px; margin-bottom: 10px;\" placeholder=\"Enter calibration value\">';"
+            "  html += '</div>';"
+            "  "
+            "  html += '<div style=\"margin-bottom: 20px;\">';"
+            "  html += '<button onclick=\"startCalibration(\\'pH\\')\" style=\"width: 48%; margin-right: 2%; padding: 10px; background: #4CAF50; color: white; border: none; border-radius: 4px;\">📏 Calibrate pH</button>';"
+            "  html += '<button onclick=\"startCalibration(\\'EC\\')\" style=\"width: 48%; padding: 10px; background: #2196F3; color: white; border: none; border-radius: 4px;\">📊 Calibrate EC</button>';"
+            "  html += '</div>';"
+            "  "
+            "  html += '<div style=\"margin-bottom: 20px;\">';"
+            "  html += '<h3>💧 Water Level Calibration</h3>';"
+            "  html += '<label><strong>Empty Range Value (cm):</strong></label>';"
+            "  let currentEmpty = currentData && currentData.config && currentData.config.waterLevelEmpty ? currentData.config.waterLevelEmpty : '';"
+            "  html += '<input type=\"number\" id=\"emptyValue\" step=\"0.1\" style=\"width: 100%; padding: 8px; margin: 5px 0;\" value=\"' + currentEmpty + '\" placeholder=\"Enter empty level in cm\">';"
+            "  html += '<button onclick=\"calibrateWaterLevel(\\'empty\\')\" style=\"width: 100%; margin-bottom: 10px; padding: 10px; background: #FF9800; color: white; border: none; border-radius: 4px;\">📏 Set Empty</button>';"
+            "  html += '<label><strong>Full Range Value (cm):</strong></label>';"
+            "  let currentFull = currentData && currentData.config && currentData.config.waterLevelFull ? currentData.config.waterLevelFull : '';"
+            "  html += '<input type=\"number\" id=\"fullValue\" step=\"0.1\" style=\"width: 100%; padding: 8px; margin: 5px 0;\" value=\"' + currentFull + '\" placeholder=\"Enter full level in cm\">';"
+            "  html += '<button onclick=\"calibrateWaterLevel(\\'full\\')\" style=\"width: 100%; padding: 10px; background: #9C27B0; color: white; border: none; border-radius: 4px;\">📏 Set Full</button>';"
+            "  html += '</div>';"
+            "  "
+            "  html += '<div style=\"margin-bottom: 20px;\">';"
+            "  html += '<label><strong>Send Interval (seconds):</strong></label>';"
+            "  let currentInterval = currentData && currentData.config && currentData.config.sendInterval ? currentData.config.sendInterval : '';"
+            "  html += '<input type=\"number\" id=\"sendInterval\" min=\"1\" max=\"86400\" style=\"width: 100%; padding: 8px; margin: 5px 0;\" value=\"' + currentInterval + '\" placeholder=\"Enter send interval in seconds\">';"
+            "  html += '<button onclick=\"updateSendInterval()\" style=\"width: 100%; padding: 10px; background: #607D8B; color: white; border: none; border-radius: 4px;\">⏰ Update Interval</button>';"
+            "  html += '</div>';"
+            "  "
+            "  html += '</div>';"
+            "  return html;"
+            "}"
+
+            "function startCalibration(sensorType) {"
+            "  if (currentData.phCalibrating || currentData.ecCalibrating) {"
+            "    alert('⚠️ Only one calibration at a time is allowed!');"
+            "    return;"
+            "  }"
+            "  "
+            "  let calibPoint = document.getElementById('calibPoint').value;"
+            "  let calibValue = parseFloat(document.getElementById('calibValue').value);"
+            "  "
+            "  if (!calibValue || calibValue <= 0) {"
+            "    alert('⚠️ Please enter a valid calibration point value!');"
+            "    return;"
+            "  }"
+            "  "
+            "  let confirmMsg = 'Start ' + sensorType + ' calibration for ' + calibPoint + ' point with value ' + calibValue + '?';"
+            "  "
+            "  if (confirm(confirmMsg)) {"
+            "    let formData = new FormData();"
+            "    formData.append('sensorType', sensorType);"
+            "    formData.append('calibrationPoint', calibPoint);"
+            "    formData.append('calibrationValue', calibValue);"
+            "    "
+            "    fetch('/api/start-calibration', {"
+            "      method: 'POST',"
+            "      body: formData"
+            "    })"
+            "    .then(r => r.json())"
+            "    .then(result => {"
+            "      if (result.success) {"
+            "        alert('✅ ' + sensorType + ' calibration started!');"
+            "      } else {"
+            "        alert('❌ ' + result.message);"
+            "      }"
+            "    })"
+            "    .catch(e => alert('❌ Error: ' + e));"
+            "  }"
+            "}"
+
+            "function calibrateWaterLevel(type) {"
+            "  let inputId = type === 'empty' ? 'emptyValue' : 'fullValue';"
+            "  let levelValue = parseFloat(document.getElementById(inputId).value);"
+            "  "
+            "  if (!levelValue || levelValue <= 0) {"
+            "    alert('⚠️ Please enter a valid ' + type + ' level value!');"
+            "    return;"
+            "  }"
+            "  "
+            "  let confirmMsg = 'Set ' + type + ' water level to ' + levelValue + ' cm?';"
+            "  "
+            "  if (confirm(confirmMsg)) {"
+            "    let formData = new FormData();"
+            "    formData.append('type', type);"
+            "    formData.append('value', levelValue);"
+            "    "
+            "    fetch('/api/water-level-calibration', {"
+            "      method: 'POST',"
+            "      body: formData"
+            "    })"
+            "    .then(r => r.json())"
+            "    .then(result => {"
+            "      if (result.success) {"
+            "        alert('✅ Water level ' + type + ' point set to ' + levelValue + ' cm!');"
+            "      } else {"
+            "        alert('❌ ' + result.message);"
+            "      }"
+            "    })"
+            "    .catch(e => alert('❌ Error: ' + e));"
+            "  }"
+            "}"
+
+            "function updateSendInterval() {"
+            "  let interval = parseInt(document.getElementById('sendInterval').value);"
+            "  "
+            "  if (interval <= 0 || interval > 86400) {"  // Changed from interval < 10
+            "    alert('❌ Send interval must be between 1 and 86400 seconds!');"  // Updated message
+            "    return;"
+            "  }"
+            "  "
+            "  let formData = new FormData();"
+            "  formData.append('sendInterval', interval);"
+            "  "
+            "  fetch('/api/update-interval', {"
+            "    method: 'POST',"
+            "    body: formData"
+            "  })"
+            "  .then(r => r.json())"
+            "  .then(result => {"
+            "    if (result.success) {"
+            "      alert('✅ Send interval updated to ' + interval + ' seconds!');"
+            "    } else {"
+            "      alert('❌ ' + result.message);"
+            "    }"
+            "  })"
+            "  .catch(e => alert('❌ Error: ' + e));"
+            "}"
+
             "updateReadings();"
+             "setupInputListeners();" 
             "setInterval(updateReadings, 2000);"
             "</script></body></html>";
 
@@ -1818,6 +2037,7 @@ void startAsyncWebServer()
           String newSSID = request->getParam("ssid", true)->value();
           String newPass = request->getParam("pass", true)->value();
           String newAPI = request->getParam("api", true)->value();
+          String newWebSocketURL = request->hasParam("wsurl", true) ? request->getParam("wsurl", true)->value() : "";
           int newPort = request->getParam("port", true)->value().toInt();
           
           // Validate inputs
@@ -1831,6 +2051,7 @@ void startAsyncWebServer()
           prefs.putString("ssid", newSSID);
           prefs.putString("pass", newPass);
           prefs.putString("api", newAPI);
+          prefs.putString("wsurl", newWebSocketURL);
           prefs.putInt("port", newPort);
           prefs.end();
           
@@ -1954,6 +2175,118 @@ void startAsyncWebServer()
         }
     });
 
+    // Manual calibration endpoint - SIMPLIFIED to prevent resets
+     server.on("/api/start-calibration", HTTP_POST, [](AsyncWebServerRequest *request) {
+        if (request->hasParam("sensorType", true) && 
+            request->hasParam("calibrationPoint", true) && 
+            request->hasParam("calibrationValue", true)) {
+            
+            String sensorType = request->getParam("sensorType", true)->value();
+            String calibPoint = request->getParam("calibrationPoint", true)->value();
+            float calibValue = request->getParam("calibrationValue", true)->value().toFloat();
+            
+            if (calibValue <= 0) {
+                request->send(200, "application/json", "{\"success\":false,\"message\":\"Invalid calibration value\"}");
+                return;
+            }
+            
+            // Check if any calibration is already in progress
+            if (phCalibrationInProgress || ecCalibrationInProgress) {
+                request->send(200, "application/json", "{\"success\":false,\"message\":\"Another calibration is already active\"}");
+                return;
+            }
+            
+            if (sensorType == "pH") {
+                // Actually start the pH calibration
+                phCalibrationInProgress = true;
+                phCalibrationPoint = calibPoint;
+                phTargetValue = calibValue;
+                phCalibrationStartTime = millis();
+                phStabilityCount = 0;
+                phStabilityIndex = 0;
+                phLastStableVoltage = 0;
+                phCalibrationId = "manual_" + String(millis()); // Generate ID for manual calibration
+                
+                Serial.printf("[MANUAL CAL] ✅ Starting pH %s point calibration (target: %.2f)\n", calibPoint.c_str(), calibValue);
+                request->send(200, "application/json", "{\"success\":true,\"message\":\"pH calibration started\"}");
+                
+            } else if (sensorType == "EC") {
+                // Actually start the EC calibration
+                ecCalibrationInProgress = true;
+                ecCalibrationPoint = calibPoint;
+                ecTargetValue = calibValue;
+                ecCalibrationStartTime = millis();
+                ecStabilityCount = 0;
+                ecStabilityIndex = 0;
+                ecLastStableVoltage = 0;
+                ecCalibrationId = "manual_" + String(millis()); // Generate ID for manual calibration
+                
+                Serial.printf("[MANUAL CAL] ✅ Starting EC %s point calibration (target: %.2f)\n", calibPoint.c_str(), calibValue);
+                request->send(200, "application/json", "{\"success\":true,\"message\":\"EC calibration started\"}");
+                
+            } else {
+                request->send(200, "application/json", "{\"success\":false,\"message\":\"Invalid sensor type\"}");
+            }
+        } else {
+            request->send(400, "application/json", "{\"success\":false,\"message\":\"Missing required parameters\"}");
+        }
+    });
+
+    // Water level calibration endpoint - SIMPLIFIED to prevent resets
+    server.on("/api/water-level-calibration", HTTP_POST, [](AsyncWebServerRequest *request) {
+        if (request->hasParam("type", true) && request->hasParam("value", true)) {
+            String type = request->getParam("type", true)->value();
+            float value = request->getParam("value", true)->value().toFloat();
+            
+            if (value <= 0) {
+                request->send(200, "application/json", "{\"success\":false,\"message\":\"Invalid water level value\"}");
+                return;
+            }
+            
+            prefs.begin("calib", false);
+            if (type == "empty") {
+                waterLevelEmpty = value;
+                prefs.putFloat("wl_empty", waterLevelEmpty);
+                Serial.printf("[WATER CAL] Empty level set to: %.1f cm\n", waterLevelEmpty);
+            } else if (type == "full") {
+                waterLevelFull = value;
+                prefs.putFloat("wl_full", waterLevelFull);
+                Serial.printf("[WATER CAL] Full level set to: %.1f cm\n", waterLevelFull);
+            } else {
+                prefs.end();
+                request->send(200, "application/json", "{\"success\":false,\"message\":\"Invalid calibration type\"}");
+                return;
+            }
+            prefs.end();
+            
+            request->send(200, "application/json", "{\"success\":true,\"message\":\"Water level calibrated\"}");
+        } else {
+            request->send(400, "application/json", "{\"success\":false,\"message\":\"Missing required parameters\"}");
+        }
+    });
+
+    // Send interval update endpoint - SIMPLIFIED to prevent resets
+    server.on("/api/update-interval", HTTP_POST, [](AsyncWebServerRequest *request) {
+        if (request->hasParam("sendInterval", true)) {
+            int interval = request->getParam("sendInterval", true)->value().toInt();
+            
+            if (interval <= 0 || interval > 86400) {  // Changed from interval < 10
+                request->send(200, "application/json", "{\"success\":false,\"message\":\"Interval must be between 1 and 86400 seconds\"}");  // Updated message
+                return;
+            }
+            
+            sendInterval = interval * 1000; // Convert seconds to milliseconds
+            prefs.begin("config", false);
+            prefs.putULong("sendInterval", sendInterval);
+            prefs.end();
+            
+            Serial.printf("[CONFIG] Send interval updated to %d seconds (%lu ms)\n", interval, sendInterval);
+            request->send(200, "application/json", "{\"success\":true,\"message\":\"Send interval updated\"}");
+        } else {
+            request->send(400, "application/json", "{\"success\":false,\"message\":\"Missing required parameter\"}");
+        }
+    });
+
     // Start the server
     server.begin();
     Serial.println("[WEB] ✅ Async server started successfully");
@@ -1986,6 +2319,161 @@ void tryConnectSTA() {
     }
 }
 
+// ─── WEBSOCKET FUNCTIONS ────────────────────────────────────────────
+void webSocketEvent(WStype_t type, uint8_t * payload, size_t length) {
+    switch(type) {
+        case WStype_DISCONNECTED:
+            Serial.println("[WS] Disconnected");
+            break;
+        case WStype_CONNECTED:
+            Serial.printf("[WS] Connected to: %s\n", payload);
+            break;
+        case WStype_TEXT:
+            {
+                String message = String((char*)payload);
+                DynamicJsonDocument doc(1024);
+                DeserializationError error = deserializeJson(doc, message);
+                
+                if (!error && doc["type"] == "sensor_update") {
+                    JsonObject data = doc["data"];
+                    JsonObject readings = data["readings"];
+                    
+                    if (readings.containsKey("waterTemp")) {
+                        displayWaterTemp = readings["waterTemp"]["value"];
+                    }
+                    if (readings.containsKey("waterLevel")) {
+                        displayWaterLevel = readings["waterLevel"]["value"];
+                    }
+                    if (readings.containsKey("airTemp")) {
+                        displayAirTemp = readings["airTemp"]["value"];
+                    }
+                    if (readings.containsKey("humidity")) {
+                        displayHumidity = readings["humidity"]["value"];
+                    }
+                    if (readings.containsKey("ph")) {
+                        displayPh = readings["ph"]["value"];
+                    }
+                    if (readings.containsKey("ec")) {
+                        displayEc = readings["ec"]["value"];
+                    }
+                }
+            }
+            break;
+        case WStype_BIN:
+        case WStype_ERROR:
+        case WStype_FRAGMENT_TEXT_START:
+        case WStype_FRAGMENT_BIN_START:
+        case WStype_FRAGMENT:
+        case WStype_FRAGMENT_FIN:
+            break;
+    }
+}
+
+void initWebSocket() {
+    String host, path;
+    int port;
+    
+    if (cfgWebSocketURL.length() > 0) {
+        // Use custom WebSocket URL
+        String wsUrl = cfgWebSocketURL;
+        
+        // Remove protocol prefix if present
+        if (wsUrl.startsWith("ws://")) {
+            wsUrl = wsUrl.substring(5);
+        } else if (wsUrl.startsWith("wss://")) {
+            wsUrl = wsUrl.substring(6);
+        }
+        
+        // Parse host, port, and path
+        int portIndex = wsUrl.indexOf(':');
+        int pathIndex = wsUrl.indexOf('/');
+        
+        if (portIndex > 0 && (pathIndex == -1 || portIndex < pathIndex)) {
+            // Port is specified
+            host = wsUrl.substring(0, portIndex);
+            if (pathIndex > 0) {
+                port = wsUrl.substring(portIndex + 1, pathIndex).toInt();
+                path = wsUrl.substring(pathIndex);
+            } else {
+                port = wsUrl.substring(portIndex + 1).toInt();
+                path = "/";
+            }
+        } else if (pathIndex > 0) {
+            // No port specified, path present
+            host = wsUrl.substring(0, pathIndex);
+            port = 80; // Default WebSocket port
+            path = wsUrl.substring(pathIndex);
+        } else {
+            // Only host specified
+            host = wsUrl;
+            port = 80;
+            path = "/";
+        }
+        
+        Serial.printf("[WS] Using custom WebSocket URL: %s:%d%s\n", host.c_str(), port, path.c_str());
+    } else {
+        // Use default API settings
+        host = cfgAPI;
+        port = cfgPort;
+        path = "/ws";
+        Serial.printf("[WS] Using default WebSocket: %s:%d%s\n", host.c_str(), port, path.c_str());
+    }
+    
+    webSocket.begin(host, port, path);
+    webSocket.onEvent(webSocketEvent);
+    webSocket.setReconnectInterval(5000);
+    Serial.println("[WS] WebSocket initialized");
+}
+
+// ─── LCD FUNCTIONS ────────────────────────────────────────────────
+void initLCD() {
+    lcd.init();
+    lcd.backlight();
+    lcd.setCursor(0, 0);
+    lcd.print("ECOPONICS");
+    lcd.setCursor(0, 1);
+    lcd.print("Initializing...");
+    delay(2000);
+    Serial.println("[LCD] LCD initialized");
+}
+
+void updateDisplay() {
+    if (millis() - lastDisplayUpdate < displayUpdateInterval) {
+        return;
+    }
+    
+    lcd.clear();
+    
+    // Line 1: ECOPONICS
+    lcd.setCursor(0, 0);
+    lcd.print("ECOPONICS");
+    
+    // Line 2: wt temp: 0.0 C wt lvl: 100%
+    lcd.setCursor(0, 1);
+    lcd.print("wt temp:");
+    lcd.print(displayWaterTemp, 1);
+    lcd.print("C wt lvl:");
+    lcd.print((int)displayWaterLevel);
+    lcd.print("%");
+    
+    // Line 3: air temp: 0.0 C hum: 100%
+    lcd.setCursor(0, 2);
+    lcd.print("air temp:");
+    lcd.print(displayAirTemp, 1);
+    lcd.print("C hum:");
+    lcd.print((int)displayHumidity);
+    lcd.print("%");
+    
+    // Line 4: ph: 0.00 ec: 0.00
+    lcd.setCursor(0, 3);
+    lcd.print("ph:");
+    lcd.print(displayPh, 2);
+    lcd.print(" ec:");
+    lcd.print(displayEc, 2);
+    
+    lastDisplayUpdate = millis();
+}
+
 void sendReadings()
 {
     if (WiFi.status() != WL_CONNECTED)
@@ -2011,6 +2499,12 @@ void sendReadings()
 
     float ph = calculatePH(phVoltage);
     float ec = calculateEC(ecVoltage);
+
+        // Update local display variables with current sensor readings
+        displayWaterTemp = waterTemp;
+        displayWaterLevel = getWaterLevelPercentage();
+        displayPh = ph;
+        displayEc = ec;
 
         // Water level already handles errors in readWaterLevel
         if (waterLevel < 0 || isnan(waterLevel))
@@ -2100,7 +2594,15 @@ void setup()
     cfgSSID = prefs.getString("ssid", "");
     cfgPass = prefs.getString("pass", "");
     cfgAPI = prefs.getString("api", "");
+    cfgWebSocketURL = prefs.getString("wsurl", "");
     cfgPort = prefs.getInt("port", 5000);
+    sendInterval = prefs.getULong("sendInterval", 1 * 1000); // Default 1 second
+    prefs.end();
+
+    // Load calibration data including water level bounds
+    prefs.begin("calib", true);
+    waterLevelEmpty = prefs.getFloat("wl_empty", 50.0);  // Default empty at 50cm
+    waterLevelFull = prefs.getFloat("wl_full", 5.0);     // Default full at 5cm
     prefs.end();
 
     // Initialize hardware
@@ -2110,6 +2612,9 @@ void setup()
     ads.setGain(GAIN_ONE);
     pinMode(TRIG_PIN, OUTPUT);
     pinMode(ECHO_PIN, INPUT);
+    
+    // Initialize LCD
+    initLCD();
     
     // Initialize calibration system
     loadCalibrationData();
@@ -2135,6 +2640,10 @@ void setup()
                   AP_SSID, WiFi.softAPIP().toString().c_str());
     if (WiFi.status() == WL_CONNECTED) {
         Serial.println("🌐 WiFi Connected: " + WiFi.localIP().toString());
+        // Initialize WebSocket if WiFi is connected
+        if (!cfgWebSocketURL.isEmpty() || !cfgAPI.isEmpty()) {
+            initWebSocket();
+        }
     }
     Serial.println(String("=").substring(0, 50) + "\n");
 }
@@ -2161,15 +2670,20 @@ void loop()
                           ecLastStatusTime, ecCalibrationPoint);
     }
 
-    // Normal operations when not calibrating
-    if (!phCalibrationInProgress && !ecCalibrationInProgress) {
-        // Send sensor data periodically
-        if (millis() - lastSendTime > sendInterval) {
-            sendReadings();
-            lastSendTime = millis();
-        }
+    // ✅ FIXED: Send sensor data ALWAYS (even during calibration)
+    if (millis() - lastSendTime > sendInterval) {
+        sendReadings();
+        lastSendTime = millis();
+    }
 
-        // Check for pending calibrations
+    // WebSocket loop
+    webSocket.loop();
+    
+    // Update LCD display
+    updateDisplay();
+
+    // Check for pending calibrations (only when not already calibrating)
+    if (!phCalibrationInProgress && !ecCalibrationInProgress) {
         if (millis() - lastCalibrationCheckTime > calibrationCheckInterval &&
             WiFi.status() == WL_CONNECTED) {
             checkForPendingCalibrations(phVoltage, ecVoltage);
@@ -2178,32 +2692,32 @@ void loop()
     }
 
     // SMS operations - NOW WITH HIGHER PRIORITY AND FASTER PROCESSING
-if (simInitialized) {
-    // Check for incoming SMS every loop (no delay!)
-    checkIncomingSMS();
-    
-    // Process outgoing message queue
-    processMessageQueue();
-    
-    // Check for missed messages every 30 seconds
-    static unsigned long lastMissedCheck = 0;
-    if (millis() - lastMissedCheck > 30000) {
-        checkForMissedSMS();  // ✅ This is already here!
-        lastMissedCheck = millis();
+    if (simInitialized) {
+        // Check for incoming SMS every loop (no delay!)
+        checkIncomingSMS();
+        
+        // Process outgoing message queue
+        processMessageQueue();
+        
+        // Check for missed messages every 30 seconds
+        static unsigned long lastMissedCheck = 0;
+        if (millis() - lastMissedCheck > 30000) {
+            checkForMissedSMS();
+            lastMissedCheck = millis();
+        }
+        
+        // Fetch pending messages from server
+        if (millis() - lastSMSFetch > SMS_FETCH_INTERVAL && WiFi.status() == WL_CONNECTED) {
+            fetchPendingMessages();
+            lastSMSFetch = millis();
+        }
+        
+        // Update SIM status
+        if (millis() - lastStatusUpdate > STATUS_UPDATE_INTERVAL) {
+            updateSimStatus();
+            lastStatusUpdate = millis();
+        }
     }
-    
-    // Fetch pending messages from server
-    if (millis() - lastSMSFetch > SMS_FETCH_INTERVAL && WiFi.status() == WL_CONNECTED) {
-        fetchPendingMessages();
-        lastSMSFetch = millis();
-    }
-    
-    // Update SIM status
-    if (millis() - lastStatusUpdate > STATUS_UPDATE_INTERVAL) {
-        updateSimStatus();
-        lastStatusUpdate = millis();
-    }
-}
 
     // WiFi connection monitoring and reconnection
     static unsigned long lastWiFiCheck = 0;
@@ -2211,6 +2725,9 @@ if (simInitialized) {
         if (cfgSSID.length() && cfgPass.length() && WiFi.status() != WL_CONNECTED) {
             Serial.println("[WIFI] Connection lost, attempting to reconnect...");
             tryConnectSTA();
+        } else if (WiFi.status() == WL_CONNECTED && !webSocket.isConnected() && (!cfgWebSocketURL.isEmpty() || !cfgAPI.isEmpty())) {
+            // Reconnect WebSocket if WiFi is connected but WebSocket is not
+            initWebSocket();
         }
         lastWiFiCheck = millis();
     }

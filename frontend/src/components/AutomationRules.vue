@@ -287,17 +287,12 @@ const triggers = ref(['pH Level', 'EC Level', 'Water Level', 'Air Temperature', 
 
 // Update actions array with your actual actuators
 const actions = ref([
-  'Release pH Up Solution',
-  'Release pH Down Solution',
   'Turn On Water Pump',
   'Turn Off Water Pump',
   'Turn On Fan',             // Changed from "Aerator" to "Fan"
   'Turn Off Fan',            // Changed from "Aerator" to "Fan"
   'Turn On Chiller',         // Added
-  'Turn Off Chiller',        // Added
-  'Release Fertilizer A',
-  'Release Fertilizer B',
-  'Release Fertilizer C'     // Added
+  'Turn Off Chiller'         // Added
 ])
 
 // Track loading state
@@ -311,7 +306,7 @@ const newRule = ref({
   trigger: 'pH Level',
   condition: '<',
   value: 5.5,
-  action: 'Release pH Up Solution',
+  action: 'Turn On Water Pump',
   solutionAmount: 5,
   actuatorId: '', // Will be populated based on action
   // Keep only until condition fields
@@ -329,17 +324,12 @@ const rules = ref([])
 
 // Actuator mapping to connect actions with actuator IDs from your actual system
 const actuatorMapping = {
-  'Release pH Up Solution': 'ph-up-pump',
-  'Release pH Down Solution': 'ph-down-pump',
   'Turn On Water Pump': 'irrigation-pump',
   'Turn Off Water Pump': 'irrigation-pump',
   'Turn On Fan': 'fan',
   'Turn Off Fan': 'fan',
   'Turn On Chiller': 'chiller',
-  'Turn Off Chiller': 'chiller',
-  'Release Fertilizer A': 'fertilizer-pump-a',
-  'Release Fertilizer B': 'fertilizer-pump-b',
-  'Release Fertilizer C': 'fertilizer-pump-c'
+  'Turn Off Chiller': 'chiller'
 }
 
 // Auto-select actuatorId when action changes
@@ -621,9 +611,9 @@ const resetNewRule = () => {
     trigger: 'pH Level',
     condition: '<',
     value: 5.5,
-    action: 'Release pH Up Solution',
+    action: 'Turn On Water Pump',
     solutionAmount: 5,
-    actuatorId: actuatorMapping['Release pH Up Solution'] || '',
+    actuatorId: actuatorMapping['Turn On Water Pump'] || '',
     // Reset until condition fields
     untilConditionEnabled: true,
     untilTrigger: 'Air Temperature',
@@ -726,13 +716,6 @@ const getActionIcon = (action) => {
     case 'Turn On Chiller':
     case 'Turn Off Chiller':
       return 'fa-snowflake'
-    case 'Release Fertilizer A':
-    case 'Release Fertilizer B':
-    case 'Release Fertilizer C':
-      return 'fa-vial'
-    case 'Trigger pH Up Pump':
-    case 'Trigger pH Down Pump':
-      return 'fa-flask'
     default:
       return 'fa-bolt'
   }

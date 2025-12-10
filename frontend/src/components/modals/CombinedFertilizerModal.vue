@@ -5,7 +5,7 @@
         <div class="modal-header">
           <h5 class="modal-title">
             <i class="fas fa-flask me-2"></i>
-            Combined Fertilizer Dispensing
+            Fertilizer & pH Stabilizer
           </h5>
           <button type="button" class="btn-close" @click="closeCombinedFertilizerModal"></button>
         </div>
@@ -24,20 +24,29 @@
             <ul class="nav nav-tabs mb-3">
               <li class="nav-item">
                 <button class="nav-link" 
-                  :class="{ active: fertilizerMode === 'manual', disabled: autoDosingActiveLocal }"
-                  :disabled="autoDosingActiveLocal"
-                  @click="!autoDosingActiveLocal && (fertilizerMode = 'manual')">
+                  :class="{ active: fertilizerMode === 'manual', disabled: isManualDisabled }"
+                  :disabled="isManualDisabled"
+                  @click="!isManualDisabled && (fertilizerMode = 'manual')">
                   <i class="fas fa-sliders-h me-2"></i>Manual Mode
-                  <span v-if="autoDosingActiveLocal" class="badge bg-warning ms-2 text-dark">Disabled</span>
+                  <span v-if="isManualDisabled" class="badge bg-warning ms-2 text-dark">Disabled</span>
                 </button>
               </li>
               <li class="nav-item">
                 <button class="nav-link" 
-                  :class="{ active: fertilizerMode === 'auto', disabled: isDispensingFertilizers && !autoDosingActiveLocal }" 
-                  :disabled="isDispensingFertilizers && !autoDosingActiveLocal"
-                  @click="!(isDispensingFertilizers && !autoDosingActiveLocal) && (fertilizerMode = 'auto')">
+                  :class="{ active: fertilizerMode === 'auto', disabled: isAutoDisabled }" 
+                  :disabled="isAutoDisabled"
+                  @click="!isAutoDisabled && (fertilizerMode = 'auto')">
                   <i class="fas fa-magic me-2"></i>Auto Mode
-                  <span v-if="isDispensingFertilizers && !autoDosingActiveLocal" class="badge bg-warning ms-2 text-dark">Disabled</span>
+                  <span v-if="isAutoDisabled" class="badge bg-warning ms-2 text-dark">Disabled</span>
+                </button>
+              </li>
+              <li class="nav-item">
+                <button class="nav-link" 
+                  :class="{ active: fertilizerMode === 'ph-stabilizer', disabled: isPhStabilizerDisabled }"
+                  :disabled="isPhStabilizerDisabled"
+                  @click="!isPhStabilizerDisabled && (fertilizerMode = 'ph-stabilizer')">
+                  <i class="fas fa-vial me-2"></i>pH Stabilizer
+                  <span v-if="isPhStabilizerDisabled" class="badge bg-warning ms-2 text-dark">Disabled</span>
                 </button>
               </li>
             </ul>
@@ -266,7 +275,7 @@
             </div>
 
             <!-- Auto Mode Content -->
-            <div v-else>
+            <div v-else-if="fertilizerMode === 'auto'">
               <!-- Water Level and EC Display -->
               <div class="row mb-3">
                 <div class="col-6">
@@ -321,7 +330,7 @@
               <!-- Dose Settings -->
               <div class="card mb-3">
                 <div class="card-header">
-                  <h6 class="mb-0"><i class="fas fa-cogs me-2 text-white"></i>Auto-Dosing Settings</h6>
+                  <h6 class="mb-0 text-white"><i class="fas fa-cogs me-2 "></i>Auto-Dosing Settings</h6>
                 </div>
                 <div class="card-body">
                   <div class="row g-3">
@@ -494,6 +503,212 @@
                 </div>
               </div>
             </div>
+
+            <!-- pH Stabilizer Mode Content -->
+            <div v-else-if="fertilizerMode === 'ph-stabilizer'">
+              <!-- pH Stabilizer Status Display -->
+              <div v-if="phStabilizerActive" class="auto-dosing-status mb-3">
+                <div class="d-flex justify-content-between align-items-center mb-2 auto-dosing-status-header">
+                  <h6 class="status-title mb-0">
+                    <i class="fas fa-vial me-2"></i>pH Stabilizer Status
+                  </h6>
+                  <span v-if="phStabilizerStatus" class="status-indicator ms-2">
+                    <span class="status-badge" :class="getPhStabilizerStatusClass()">
+                      {{ getPhStabilizerStatusText() }}
+                    </span>
+                  </span>
+                </div>
+                
+                <div class="progress" style="height: 10px; margin-top: 1rem;">
+                  <div class="progress-bar bg-success progress-bar-striped progress-bar-animated"
+                    :style="{ width: `${(phCurrentCycle / phTotalCycles) * 100}%` }"></div>
+                </div>
+
+                <div class="d-flex justify-content-between mt-2">
+                  <div>
+                    <i class="fas fa-tachometer-alt me-1"></i>
+                    <span>Current pH: {{ formattedPH }}</span>
+                    <span class="mx-2">→</span>
+                    <span>Target: {{ targetPHValue }} pH</span>
+                    <span v-if="phGap !== null" class="ms-2" :class="{
+                      'text-danger': Math.abs(phGap) > 0.5,
+                      'text-success': Math.abs(phGap) <= phTolerance,
+                      'text-warning': Math.abs(phGap) > phTolerance && Math.abs(phGap) <= 0.5
+                    }">
+                      ({{ phGap > 0 ? '+' : '' }}{{ phGap.toFixed(1) }})
+                    </span>
+                  </div>
+                  <div>
+                    <span>Cycle {{ phCurrentCycle }} of {{ phTotalCycles }}</span>
+                  </div>
+                </div>
+
+                <!-- pH Stabilizer Timer Container -->
+                <div class="auto-status-details mt-3">
+                  <!-- Dispensing Status -->
+                  <div v-if="phDispensing" class="alert alert-warning py-2 mb-2">
+                    <div class="d-flex justify-content-between align-items-center">
+                      <div>
+                        <i class="fas fa-flask me-2"></i>
+                        <span>Dispensing pH solution...</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- Mixing Status -->
+                  <div v-if="phMixing && phMixingCountdown > 0" class="alert alert-info py-2 mb-2">
+                    <div class="d-flex justify-content-between align-items-center">
+                      <div>
+                        <i class="fas fa-sync-alt me-2 fa-spin"></i>
+                        <span>Mixing solution...</span>
+                      </div>
+                      <div class="countdown-timer">
+                        <i class="fas fa-clock me-1"></i>
+                        <span>{{ formatTime(phMixingCountdown) }}</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Emergency Stop Button -->
+                <div class="emergency-controls mt-2">
+                  <div class="emergency-buttons">
+                    <button class="btn btn-sm btn-danger" @click="stopPHStabilizer">
+                      <i class="fas fa-stop-circle"></i>
+                      Stop pH Stabilizer
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Current pH Display -->
+              <div class="row mb-3">
+                <div class="col-6">
+                  <div class="water-level-display">
+                    <i class="fas fa-tint me-3"></i>
+                    <div>
+                      <div class="water-volume">
+                        {{ currentWaterLevel !== null && currentWaterLevel !== undefined ? currentWaterLevel.toFixed(1) + '%' : 'N/A' }}
+                      </div>
+                      <small class="text-muted">Water Level</small>
+                    </div>
+                  </div>
+                </div>
+                <div class="col-6">
+                  <div class="ec-level-display">
+                    <i class="fas fa-vial me-3"></i>
+                    <div>
+                      <div class="ec-value">{{ formattedPH }}</div>
+                      <small class="text-muted">Current pH Level</small>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Target pH & Tolerance Settings -->
+              <div class="row g-3 mb-3">
+                <div class="col-6">
+                  <label class="form-label">Target pH</label>
+                  <div class="target-ec-control">
+                    <button class="ec-btn minus" @click="decrementTargetPH" :disabled="targetPHValue <= 5.0">-</button>
+                    <input type="number" class="ec-input" v-model.number="targetPHValue" min="5.0" max="8.5" step="0.1">
+                    <button class="ec-btn plus" @click="incrementTargetPH" :disabled="targetPHValue >= 8.5">+</button>
+                  </div>
+                  <small class="form-text text-muted">
+                    System will adjust pH until this level is reached
+                  </small>
+                </div>
+                
+                <div class="col-6">
+                  <label class="form-label">pH Tolerance (±)</label>
+                  <div class="target-ec-control">
+                    <button class="ec-btn minus" @click="decrementPHTolerance" :disabled="phTolerance <= 0.1">-</button>
+                    <input type="number" class="ec-input" v-model.number="phTolerance" min="0.1" max="0.5" step="0.1">
+                    <button class="ec-btn plus" @click="incrementPHTolerance" :disabled="phTolerance >= 0.5">+</button>
+                  </div>
+                  <small class="form-text text-muted">
+                    pH stabilization stops when within this range of target
+                  </small>
+                </div>
+              </div>
+
+              <!-- pH Stabilizer Settings -->
+              <div class="card mb-3">
+                <div class="card-header">
+                  <h6 class="mb-0 text-white"><i class="fas fa-vial me-2 "></i>pH Stabilizer Settings</h6>
+                </div>
+                <div class="card-body">
+                  <div class="row g-3">
+                    <!-- Dose Amount -->
+                    <div class="col-6">
+                      <label class="form-label">Dose Amount (mL)</label>
+                      <div class="input-group">
+                        <button class="input-group-text" @click="decrementPHDoseAmount" :disabled="phDoseAmount <= 1">
+                          <i class="fas fa-minus"></i>
+                        </button>
+                        <input type="number" class="form-control" v-model.number="phDoseAmount" min="1" max="50">
+                        <button class="input-group-text" @click="incrementPHDoseAmount" :disabled="phDoseAmount >= 50">
+                          <i class="fas fa-plus"></i>
+                        </button>
+                      </div>
+                      <small class="form-text text-muted">
+                        Amount to dispense in each dosing cycle
+                      </small>
+                    </div>
+                    
+                    <!-- Max Cycles -->
+                    <div class="col-6">
+                      <label class="form-label">Maximum Cycles</label>
+                      <div class="input-group">
+                        <button class="input-group-text" @click="decrementPHMaxCycles" :disabled="phMaxCycles <= 5">
+                          <i class="fas fa-minus"></i>
+                        </button>
+                        <input type="number" class="form-control" v-model.number="phMaxCycles" min="5" max="50">
+                        <button class="input-group-text" @click="incrementPHMaxCycles" :disabled="phMaxCycles >= 50">
+                          <i class="fas fa-plus"></i>
+                        </button>
+                      </div>
+                      <small class="form-text text-muted">
+                        Maximum number of dosing cycles to prevent overdosing
+                      </small>
+                    </div>
+                    
+                    <!-- Mixing Time -->
+                    <div class="col-12">
+                      <label class="form-label">Mixing Time (seconds)</label>
+                      <div class="input-group">
+                        <button class="input-group-text" @click="decrementPHMixingTime" :disabled="phMixingTime <= 30">
+                          <i class="fas fa-minus"></i>
+                        </button>
+                        <input type="number" class="form-control" v-model.number="phMixingTime" min="30" max="600" step="30">
+                        <button class="input-group-text" @click="incrementPHMixingTime" :disabled="phMixingTime >= 600">
+                          <i class="fas fa-plus"></i>
+                        </button>
+                      </div>
+                      <small class="form-text text-muted">
+                        Time to mix after each dose (30-600 seconds)
+                      </small>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Process Explanation -->
+              <div class="alert alert-info mb-3">
+                <div class="d-flex">
+                  <i class="fas fa-info-circle mt-1 me-2 fa-lg"></i>
+                  <div>
+                    <strong>How pH Stabilizer Works:</strong>
+                    <ol class="mb-0 mt-1">
+                      <li>System will dispense <strong>{{ phDoseAmount }}mL</strong> of selected pH adjuster</li>
+                      <li>Wait <strong>{{ phMixingTime }}s</strong> for solution to mix thoroughly</li>
+                      <li>Check if pH reached target (within ±{{ phTolerance }})</li>
+                      <li>If target not reached, repeat (max {{ phMaxCycles }} cycles)</li>
+                    </ol>
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -509,12 +724,16 @@
             <i v-else-if="isDispensingFertilizers" class="fas fa-spinner fa-spin me-2"></i>
             <i v-else class="fas fa-flask me-2"></i>
             <span v-if="isSubmitting">
-              {{ fertilizerMode === 'manual' ? 'Starting Dispensing...' : 'Starting Auto-Dosing...' }}
+              {{ fertilizerMode === 'manual' ? 'Starting Dispensing...' : 
+                 fertilizerMode === 'auto' ? 'Starting Auto-Dosing...' : 'Starting pH Stabilizer...' }}
             </span>
             <span v-else-if="isDispensingFertilizers">
               Processing...
             </span>
-            <span v-else>{{ fertilizerMode === 'manual' ? 'Start Dispensing' : 'Start Auto-Dosing' }}</span>
+            <span v-else>
+              {{ fertilizerMode === 'manual' ? 'Start Dispensing' : 
+                 fertilizerMode === 'auto' ? 'Start Auto-Dosing' : 'Start pH Stabilizer' }}
+            </span>
           </button>
         </div>
       </div>
@@ -526,7 +745,7 @@
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { Modal } from 'bootstrap'
 import axios from 'axios'
-import { addSensorUpdateListener, removeSensorUpdateListener } from '../../services/websocket.js'
+import { addSensorUpdateListener, removeSensorUpdateListener, addFertilizerProgressListener, removeFertilizerProgressListener } from '../../services/websocket.js'
 
 const API_URL = process.env.VUE_APP_API_URL || 'http://localhost:5000'
 
@@ -568,6 +787,7 @@ const modalRef = ref(null)
 const isLoading = ref(true)
 const isSubmitting = ref(false)
 const dispensingCountdown = ref(0)
+const isDispensingFertilizers = ref(props.isDispensingFertilizers)
 
 // Timing controls
 const dispensingDelayHours = ref(0)
@@ -582,13 +802,58 @@ const mixingTime = ref(300)
 const tolerance = ref(0.1)
 const fertilizerDelay = ref(5)
 
+// pH stabilizer settings
+const targetPHValue = ref(6.5)
+const phDoseAmount = ref(5)
+const phMaxCycles = ref(20)
+const phMixingTime = ref(300)
+const phTolerance = ref(0.2)
+const localCurrentPH = ref(null)
+const phPumps = ref([])
+
+// pH stabilizer status
+const phStabilizerActive = ref(false)
+const phStabilizerStatus = ref(null)
+const phStabilizerProgress = ref(0)
+const phCurrentCycle = ref(0)
+const phTotalCycles = ref(0)
+const phDispensing = ref(false)
+const phMixing = ref(false)
+const phMixingCountdown = ref(0)
+const phTimeRemaining = ref(0)
+
+// Auto-dosing status variables
+const isAutoDosingActive = ref(props.autoDosingActive)
+const autoDosingStatus = ref(props.autoDosingStatus)
+const autoDosingProgress = ref(props.autoDosingProgress)
+const currentCycle = ref(0)
+const totalCycles = ref(0)
+const timeRemaining = ref(0)
+
+// System status computed properties
+const anySystemActive = computed(() => {
+  return autoDosingActiveLocal.value || isDispensingFertilizers.value || phStabilizerActive.value
+})
+
+const isManualDisabled = computed(() => {
+  return autoDosingActiveLocal.value || phStabilizerActive.value
+})
+
+const isAutoDisabled = computed(() => {
+  return (isDispensingFertilizers.value && !autoDosingActiveLocal.value) || phStabilizerActive.value
+})
+
+const isPhStabilizerDisabled = computed(() => {
+  return autoDosingActiveLocal.value || isDispensingFertilizers.value
+})
+
 // Computed properties
 const isFormValid = computed(() => {
   if (isLoading.value || isSubmitting.value) return false
   
   if (fertilizerMode.value === 'manual') {
     return props.fertilizerPumps.some(pump => pump.selected && pump.amount > 0)
-  } else {
+  } else if (fertilizerMode.value === 'auto') {
     const hasFertilizerSelected = props.fertilizerPumps.some(pump => pump.selectedAuto)
     const hasValidTargetEC = targetECValue.value > 0
     const ecToUse = localCurrentEC.value !== null ? localCurrentEC.value : props.currentEC
@@ -597,7 +862,16 @@ const isFormValid = computed(() => {
     const targetECIsHigher = targetECValue.value > currentECValue
     
     return hasFertilizerSelected && hasValidTargetEC && hasValidCurrentEC && targetECIsHigher
+  } else if (fertilizerMode.value === 'ph-stabilizer') {
+    // For pH stabilizer, we don't need manual pump selection - the system will choose the appropriate pump
+    const hasValidTargetPH = targetPHValue.value >= 5.0 && targetPHValue.value <= 8.5
+    const hasValidCurrentPH = localCurrentPH.value !== null && localCurrentPH.value !== undefined && Number(localCurrentPH.value) > 0
+    const currentPHValue = hasValidCurrentPH ? Number(localCurrentPH.value) : 0
+    const targetPHInRange = Math.abs(targetPHValue.value - currentPHValue) > phTolerance.value
+    
+    return hasValidTargetPH && hasValidCurrentPH && targetPHInRange
   }
+  return false
 })
 
 const selectedFertilizerCount = computed(() =>
@@ -669,10 +943,111 @@ const autoDosingStatusText = computed(() => {
   return 'Inactive'
 })
 
-// WebSocket sensor update handler for real-time EC updates
+// pH computed properties
+const formattedPH = computed(() => {
+  if (localCurrentPH.value === null || localCurrentPH.value === undefined) return 'N/A'
+  let phValue = Number(localCurrentPH.value)
+  return phValue.toFixed(2) + ' pH'
+})
+
+const currentPH = computed(() => {
+  return localCurrentPH.value !== null ? localCurrentPH.value : null
+})
+
+const phValidationWarning = computed(() => {
+  if (localCurrentPH.value === null || targetPHValue.value === null) return null
+  
+  const current = Number(localCurrentPH.value)
+  const target = Number(targetPHValue.value)
+  
+  if (Math.abs(target - current) <= phTolerance.value) {
+    return `pH is already within tolerance range (${current.toFixed(2)} ± ${phTolerance.value})`
+  }
+  return null
+})
+
+const phGap = computed(() => {
+  if (localCurrentPH.value === null || targetPHValue.value === null) return null
+  const current = Number(localCurrentPH.value)
+  const target = Number(targetPHValue.value)
+  return target - current
+})
+
+// pH stabilizer status computed properties
+const getPhStabilizerStatusClass = () => {
+  if (!phStabilizerStatus.value) return 'status-waiting'
+  
+  switch (phStabilizerStatus.value) {
+    case 'dispensing': return 'status-dispensing'
+    case 'mixing': return 'status-mixing'
+    case 'waiting': return 'status-waiting'
+    case 'checking': return 'status-checking'
+    default: return 'status-waiting'
+  }
+}
+
+const getPhStabilizerStatusText = () => {
+  if (!phStabilizerStatus.value) return 'Active'
+  
+  switch (phStabilizerStatus.value) {
+    case 'dispensing': return 'Dispensing'
+    case 'mixing': return 'Mixing'
+    case 'waiting': return 'Waiting'
+    case 'checking': return 'Checking pH'
+    default: return 'Active'
+  }
+}
+
+// WebSocket sensor update handler for real-time EC and pH updates
 const handleSensorUpdate = (data) => {
   if (data.ec && data.ec.value !== undefined) {
     localCurrentEC.value = data.ec.value
+  }
+  if (data.ph && data.ph.value !== undefined) {
+    localCurrentPH.value = data.ph.value
+  }
+}
+
+// Handle fertilizer progress updates (includes pH stabilizer)
+const handleFertilizerProgress = (data) => {
+  // Update auto-dosing status
+  if (data.autoDosingActive !== undefined) {
+    isAutoDosingActive.value = data.autoDosingActive
+  }
+  if (data.autoDosingStatus) {
+    autoDosingStatus.value = data.autoDosingStatus
+  }
+  if (data.currentCycle !== undefined) {
+    currentCycle.value = data.currentCycle
+  }
+  if (data.maxCycles !== undefined) {
+    totalCycles.value = data.maxCycles
+  }
+  if (data.progress !== undefined) {
+    autoDosingProgress.value = data.progress
+  }
+  if (data.timeRemaining !== undefined) {
+    timeRemaining.value = data.timeRemaining
+  }
+  
+  // Update pH stabilizer status
+  if (data.phStabilizerActive !== undefined) {
+    phStabilizerActive.value = data.phStabilizerActive
+  }
+  if (data.phStabilizerStatus) {
+    phStabilizerStatus.value = data.phStabilizerStatus
+  }
+  if (data.phCurrentCycle !== undefined) {
+    phCurrentCycle.value = data.phCurrentCycle
+  }
+  if (data.phMaxCycles !== undefined) {
+    phTotalCycles.value = data.phMaxCycles
+  }
+  if (data.phProgress !== undefined) {
+    phStabilizerProgress.value = data.phProgress
+  }
+  if (data.phTimeRemaining !== undefined) {
+    phTimeRemaining.value = data.phTimeRemaining
   }
 }
 
@@ -741,6 +1116,55 @@ const decrementDose = (pump) => {
   if (pump.amount > 1) pump.amount--
 }
 
+// pH stabilizer control methods
+const incrementTargetPH = () => {
+  if (targetPHValue.value < 8.5) {
+    targetPHValue.value = Math.round((targetPHValue.value + 0.1) * 10) / 10
+  }
+}
+
+const decrementTargetPH = () => {
+  if (targetPHValue.value > 5.0) {
+    targetPHValue.value = Math.round((targetPHValue.value - 0.1) * 10) / 10
+  }
+}
+
+const incrementPHTolerance = () => {
+  if (phTolerance.value < 0.5) {
+    phTolerance.value = Math.round((phTolerance.value + 0.1) * 10) / 10
+  }
+}
+
+const decrementPHTolerance = () => {
+  if (phTolerance.value > 0.1) {
+    phTolerance.value = Math.round((phTolerance.value - 0.1) * 10) / 10
+  }
+}
+
+const incrementPHDoseAmount = () => {
+  if (phDoseAmount.value < 50) phDoseAmount.value++
+}
+
+const decrementPHDoseAmount = () => {
+  if (phDoseAmount.value > 1) phDoseAmount.value--
+}
+
+const incrementPHMaxCycles = () => {
+  if (phMaxCycles.value < 50) phMaxCycles.value++
+}
+
+const decrementPHMaxCycles = () => {
+  if (phMaxCycles.value > 5) phMaxCycles.value--
+}
+
+const incrementPHMixingTime = () => {
+  if (phMixingTime.value < 600) phMixingTime.value += 30
+}
+
+const decrementPHMixingTime = () => {
+  if (phMixingTime.value > 30) phMixingTime.value -= 30
+}
+
 // Modal management
 const openModal = async (initialMode = 'manual') => {
   const modalElement = document.getElementById('combinedFertilizerModal')
@@ -767,13 +1191,32 @@ const openModal = async (initialMode = 'manual') => {
         })
       }
       
-      // Update local EC if available
+      // Initialize pH pumps (simulate pH Down and pH Up pumps)
+      phPumps.value = [
+        {
+          id: 'ph-down',
+          name: 'pH Down Pump',
+          type: 'ph-pump',
+          flowRate: 60,
+          selectedPH: false
+        },
+        {
+          id: 'ph-up',
+          name: 'pH Up Pump',
+          type: 'ph-pump',
+          flowRate: 60,
+          selectedPH: false
+        }
+      ]
+      
+      // Update local EC and pH if available
       if (props.currentEC !== null && props.currentEC !== undefined) {
         localCurrentEC.value = props.currentEC
       }
       
-      // Setup WebSocket listener for real-time EC updates
+      // Setup WebSocket listeners for real-time updates
       addSensorUpdateListener(handleSensorUpdate)
+      addFertilizerProgressListener(handleFertilizerProgress)
     } finally {
       isLoading.value = false
     }
@@ -781,8 +1224,9 @@ const openModal = async (initialMode = 'manual') => {
 }
 
 const closeCombinedFertilizerModal = () => {
-  // Remove WebSocket listener
+  // Remove WebSocket listeners
   removeSensorUpdateListener(handleSensorUpdate)
+  removeFertilizerProgressListener(handleFertilizerProgress)
   
   if (modalRef.value) modalRef.value.hide()
   emit('close-modal')
@@ -795,6 +1239,28 @@ const startFertilizerDispensing = async () => {
   isSubmitting.value = true
   
   try {
+    // Handle pH Stabilizer mode
+    if (fertilizerMode.value === 'ph-stabilizer') {
+      const phConfig = {
+        targetPH: targetPHValue.value,
+        tolerance: phTolerance.value,
+        doseAmount: phDoseAmount.value,
+        mixingTime: phMixingTime.value,
+        maxCycles: phMaxCycles.value
+      }
+      
+      const response = await axios.post(`${API_URL}/actuators/ph-stabilizer/start`, phConfig)
+      
+      if (response.data.success) {
+        if (typeof window.showToast === 'function') {
+          window.showToast('pH stabilization started successfully', 'success')
+        }
+        closeCombinedFertilizerModal()
+      }
+      return
+    }
+    
+    // Handle fertilizer modes (manual/auto)
     const config = {
       mode: fertilizerMode.value,
       fertilizers: props.fertilizerPumps.filter(p => 
@@ -872,6 +1338,19 @@ const stopAutoDosing = async () => {
   } catch (error) {
     if (typeof window.showToast === 'function') {
       window.showToast('Failed to stop auto-dosing: ' + error.message, 'error')
+    }
+  }
+}
+
+const stopPHStabilizer = async () => {
+  try {
+    await axios.post(`${API_URL}/actuators/ph-stabilizer/stop`)
+    if (typeof window.showToast === 'function') {
+      window.showToast('pH stabilizer stopped successfully', 'success')
+    }
+  } catch (error) {
+    if (typeof window.showToast === 'function') {
+      window.showToast('Failed to stop pH stabilizer: ' + error.message, 'error')
     }
   }
 }
@@ -960,12 +1439,14 @@ const updateCurrentEC = (newEC) => {
 // Setup WebSocket listener on component mount
 onMounted(() => {
   addSensorUpdateListener(handleSensorUpdate)
+  addFertilizerProgressListener(handleFertilizerProgress)
 })
 
 // Cleanup
 onUnmounted(() => {
-  // Remove WebSocket listener
+  // Remove WebSocket listeners
   removeSensorUpdateListener(handleSensorUpdate)
+  removeFertilizerProgressListener(handleFertilizerProgress)
   
   if (modalRef.value) {
     try {

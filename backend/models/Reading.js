@@ -8,7 +8,7 @@ const readingSchema = new mongoose.Schema({
   ph: {
     type: Number,
     min: 0,
-    max: 14
+    max: 21
   },
   ec: {
     type: Number,

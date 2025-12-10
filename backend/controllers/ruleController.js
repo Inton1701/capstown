@@ -375,9 +375,17 @@ async deactivateCurrentActuator(rule) {
     }
   }
 
-  // Get the latest sensor reading
+  // Get the latest sensor reading from real-time websocket data
   async getLatestReading() {
     try {
+      const { getLatestSensorData } = require('../services/websocket');
+      const realtimeData = getLatestSensorData();
+      
+      if (realtimeData) {
+        return realtimeData;
+      }
+      
+      // Fallback to database if no real-time data available
       const latestSensor = await Sensor.findOne().sort({ timestamp: -1 });
 
       if (!latestSensor) {

@@ -4,214 +4,207 @@
       <div class="modal-header">
         <h3>
           <i class="fas fa-flask me-2"></i>
-          Sensor Testing Tool
+          Continuous Sensor Testing
         </h3>
         <button class="close-btn" @click="$emit('close')">&times;</button>
       </div>
       
       <div class="modal-body">
-        <div class="test-mode-tabs">
-          <button 
-            class="tab-btn" 
-            :class="{ active: testMode === 'custom' }"
-            @click="testMode = 'custom'"
-          >
-            <i class="fas fa-edit me-2"></i>
-            Custom Values
-          </button>
-          <button 
-            class="tab-btn" 
-            :class="{ active: testMode === 'random' }"
-            @click="testMode = 'random'"
-          >
-            <i class="fas fa-random me-2"></i>
-            Random Generation
-          </button>
-        </div>
-
-        <!-- Custom Values Mode -->
-        <div v-if="testMode === 'custom'" class="custom-mode">
-          <div class="readings-header">
-            <h5>Sensor Readings</h5>
-            <div class="header-actions">
-              <button class="btn btn-sm btn-outline-secondary me-2" @click="loadCurrentValues">
-                <i class="fas fa-download me-1"></i>
-                Load Current
-              </button>
-              <button class="btn btn-sm btn-outline-primary" @click="addReading">
-                <i class="fas fa-plus me-1"></i>
-                Add Reading
-              </button>
+        <!-- Configuration -->
+        <div class="config-section">
+          <h5>Test Configuration</h5>
+          
+          <div class="row mb-3">
+            <div class="col-md-12">
+              <label class="form-label">Update Interval (seconds)</label>
+              <input 
+                type="number" 
+                class="form-control" 
+                v-model="updateInterval"
+                min="1"
+                max="60"
+                :disabled="isRunning"
+              >
             </div>
           </div>
 
-          <div class="alert alert-info">
-            <i class="fas fa-info-circle me-2"></i>
-            <strong>Note:</strong> Only sensors with values will be updated. Empty fields will preserve existing sensor values.
-          </div>
-
-          <div class="readings-list">
-            <div 
-              v-for="(reading, index) in customReadings" 
-              :key="index"
-              class="reading-item"
-            >
-              <div class="reading-header">
-                <span>Reading {{ index + 1 }}</span>
-                <button 
-                  class="btn btn-sm btn-outline-danger"
-                  @click="removeReading(index)"
-                  :disabled="customReadings.length === 1"
-                >
-                  <i class="fas fa-trash"></i>
-                </button>
+          <!-- Individual Sensor Configuration -->
+          <div class="sensor-config">
+            <h6>Sensor Value Ranges</h6>
+            <div class="row">
+              <div class="col-md-6 mb-3">
+                <label class="form-label">pH (0-14)</label>
+                <div class="input-group">
+                  <input 
+                    type="number" 
+                    class="form-control" 
+                    v-model="sensorRanges.ph.min"
+                    step="0.1"
+                    min="0"
+                    max="14"
+                    :disabled="isRunning"
+                    placeholder="Min"
+                  >
+                  <span class="input-group-text">-</span>
+                  <input 
+                    type="number" 
+                    class="form-control" 
+                    v-model="sensorRanges.ph.max"
+                    step="0.1"
+                    min="0"
+                    max="14"
+                    :disabled="isRunning"
+                    placeholder="Max"
+                  >
+                </div>
               </div>
               
-              <div class="sensor-inputs">
-                <div class="row">
-                  <div class="col-md-6 mb-3">
-                    <label class="form-label">
-                      pH
-                      <span v-if="reading.ph" class="text-success ms-1">
-                        <i class="fas fa-check-circle"></i>
-                      </span>
-                    </label>
-                    <input 
-                      type="number" 
-                      class="form-control" 
-                      v-model="reading.ph"
-                      step="0.1"
-                      min="0"
-                      max="14"
-                      placeholder="Leave empty to preserve current value"
-                    >
-                  </div>
-                  <div class="col-md-6 mb-3">
-                    <label class="form-label">
-                      EC (mS/cm)
-                      <span v-if="reading.ec" class="text-success ms-1">
-                        <i class="fas fa-check-circle"></i>
-                      </span>
-                    </label>
-                    <input 
-                      type="number" 
-                      class="form-control" 
-                      v-model="reading.ec"
-                      step="0.1"
-                      min="0"
-                      placeholder="Leave empty to preserve current value"
-                    >
-                  </div>
-                  <div class="col-md-6 mb-3">
-                    <label class="form-label">
-                      Water Temp (°C)
-                      <span v-if="reading.waterTemp" class="text-success ms-1">
-                        <i class="fas fa-check-circle"></i>
-                      </span>
-                    </label>
-                    <input 
-                      type="number" 
-                      class="form-control" 
-                      v-model="reading.waterTemp"
-                      step="0.1"
-                      placeholder="Leave empty to preserve current value"
-                    >
-                  </div>
-                  <div class="col-md-6 mb-3">
-                    <label class="form-label">
-                      Air Temp (°C)
-                      <span v-if="reading.airTemp" class="text-success ms-1">
-                        <i class="fas fa-check-circle"></i>
-                      </span>
-                    </label>
-                    <input 
-                      type="number" 
-                      class="form-control" 
-                      v-model="reading.airTemp"
-                      step="0.1"
-                      placeholder="Leave empty to preserve current value"
-                    >
-                  </div>
-                  <div class="col-md-6 mb-3">
-                    <label class="form-label">
-                      Humidity (%)
-                      <span v-if="reading.humidity" class="text-success ms-1">
-                        <i class="fas fa-check-circle"></i>
-                      </span>
-                    </label>
-                    <input 
-                      type="number" 
-                      class="form-control" 
-                      v-model="reading.humidity"
-                      step="0.1"
-                      min="0"
-                      max="100"
-                      placeholder="Leave empty to preserve current value"
-                    >
-                  </div>
-                  <div class="col-md-6 mb-3">
-                    <label class="form-label">
-                      Water Level (%)
-                      <span v-if="reading.waterLevel" class="text-success ms-1">
-                        <i class="fas fa-check-circle"></i>
-                      </span>
-                    </label>
-                    <input 
-                      type="number" 
-                      class="form-control" 
-                      v-model="reading.waterLevel"
-                      step="0.1"
-                      min="0"
-                      max="100"
-                      placeholder="Leave empty to preserve current value"
-                    >
-                  </div>
+              <div class="col-md-6 mb-3">
+                <label class="form-label">EC (mS/cm)</label>
+                <div class="input-group">
+                  <input 
+                    type="number" 
+                    class="form-control" 
+                    v-model="sensorRanges.ec.min"
+                    step="0.1"
+                    min="0"
+                    :disabled="isRunning"
+                    placeholder="Min"
+                  >
+                  <span class="input-group-text">-</span>
+                  <input 
+                    type="number" 
+                    class="form-control" 
+                    v-model="sensorRanges.ec.max"
+                    step="0.1"
+                    min="0"
+                    :disabled="isRunning"
+                    placeholder="Max"
+                  >
                 </div>
-                
-                <!-- Show which sensors will be updated -->
-                <div class="sensors-to-update">
-                  <small class="text-muted">
-                    <strong>Sensors to update:</strong>
-                    <span v-if="getSensorsToUpdate(reading).length === 0" class="text-warning">
-                      None (all current values will be preserved)
-                    </span>
-                    <span v-else class="text-success">
-                      {{ getSensorsToUpdate(reading).join(', ') }}
-                    </span>
-                  </small>
+              </div>
+              
+              <div class="col-md-6 mb-3">
+                <label class="form-label">Water Temperature (°C)</label>
+                <div class="input-group">
+                  <input 
+                    type="number" 
+                    class="form-control" 
+                    v-model="sensorRanges.waterTemp.min"
+                    step="0.1"
+                    :disabled="isRunning"
+                    placeholder="Min"
+                  >
+                  <span class="input-group-text">-</span>
+                  <input 
+                    type="number" 
+                    class="form-control" 
+                    v-model="sensorRanges.waterTemp.max"
+                    step="0.1"
+                    :disabled="isRunning"
+                    placeholder="Max"
+                  >
+                </div>
+              </div>
+              
+              <div class="col-md-6 mb-3">
+                <label class="form-label">Air Temperature (°C)</label>
+                <div class="input-group">
+                  <input 
+                    type="number" 
+                    class="form-control" 
+                    v-model="sensorRanges.airTemp.min"
+                    step="0.1"
+                    :disabled="isRunning"
+                    placeholder="Min"
+                  >
+                  <span class="input-group-text">-</span>
+                  <input 
+                    type="number" 
+                    class="form-control" 
+                    v-model="sensorRanges.airTemp.max"
+                    step="0.1"
+                    :disabled="isRunning"
+                    placeholder="Max"
+                  >
+                </div>
+              </div>
+              
+              <div class="col-md-6 mb-3">
+                <label class="form-label">Humidity (%)</label>
+                <div class="input-group">
+                  <input 
+                    type="number" 
+                    class="form-control" 
+                    v-model="sensorRanges.humidity.min"
+                    step="0.1"
+                    min="0"
+                    max="100"
+                    :disabled="isRunning"
+                    placeholder="Min"
+                  >
+                  <span class="input-group-text">-</span>
+                  <input 
+                    type="number" 
+                    class="form-control" 
+                    v-model="sensorRanges.humidity.max"
+                    step="0.1"
+                    min="0"
+                    max="100"
+                    :disabled="isRunning"
+                    placeholder="Max"
+                  >
+                </div>
+              </div>
+              
+              <div class="col-md-6 mb-3">
+                <label class="form-label">Water Level (%)</label>
+                <div class="input-group">
+                  <input 
+                    type="number" 
+                    class="form-control" 
+                    v-model="sensorRanges.waterLevel.min"
+                    step="0.1"
+                    min="0"
+                    max="100"
+                    :disabled="isRunning"
+                    placeholder="Min"
+                  >
+                  <span class="input-group-text">-</span>
+                  <input 
+                    type="number" 
+                    class="form-control" 
+                    v-model="sensorRanges.waterLevel.max"
+                    step="0.1"
+                    min="0"
+                    max="100"
+                    :disabled="isRunning"
+                    placeholder="Max"
+                  >
                 </div>
               </div>
             </div>
           </div>
-        </div>
-
-        <!-- Random Generation Mode -->
-        <div v-if="testMode === 'random'" class="random-mode">
-          <div class="mb-4">
-            <label class="form-label">Number of Random Readings</label>
-            <input 
-              type="number" 
-              class="form-control" 
-              v-model="randomCount"
-              min="1"
-              max="100"
-              placeholder="10"
-            >
-            <small class="form-text text-muted">
-              Generates complete readings for all sensors within configured limit ranges
-            </small>
-          </div>
           
-          <div class="random-preview">
-            <h6>Random Generation Preview:</h6>
-            <ul class="preview-list">
-              <li>pH: Random values between configured limits</li>
-              <li>EC: Random values between configured limits</li>
-              <li>Water Temperature: Random values between configured limits</li>
-              <li>Air Temperature: Random values between configured limits</li>
-              <li>Humidity: Random values between configured limits</li>
-              <li>Water Level: Random values between configured limits</li>
-            </ul>
+          <div class="alert alert-info">
+            <i class="fas fa-info-circle me-2"></i>
+            <strong>Note:</strong> Random sensor values will be generated within each sensor's range and sent to the server every {{ updateInterval }} seconds.
+            <div v-if="isRunning" class="mt-2">
+              <div class="test-status">
+                <div class="status-item">
+                  <i class="fas fa-play-circle me-1 text-success"></i>
+                  <strong>Testing Active</strong>
+                </div>
+                <div class="status-item">
+                  <i class="fas fa-chart-line me-1"></i>
+                  <span>{{ readingCount }} readings generated</span>
+                </div>
+                <div class="status-item">
+                  <i class="fas fa-clock me-1"></i>
+                  <span>Duration: {{ formatDuration(testingDuration) }}</span>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -219,16 +212,16 @@
       <div class="modal-footer">
         <button class="btn btn-secondary" @click="$emit('close')">
           <i class="fas fa-times me-2"></i>
-          Cancel
+          Close
         </button>
         <button 
-          class="btn btn-primary" 
-          @click="submitTest"
-          :disabled="isSubmitting || (testMode === 'custom' && !hasAnyValues())"
+          class="btn" 
+          :class="isRunning ? 'btn-danger' : 'btn-success'"
+          @click="toggleTesting"
+          :disabled="!isRunning && !isConfigValid"
         >
-          <i class="fas fa-spinner fa-spin me-2" v-if="isSubmitting"></i>
-          <i class="fas fa-flask me-2" v-else></i>
-          Run Test
+          <i class="fas me-2" :class="isRunning ? 'fa-stop' : 'fa-play'"></i>
+          {{ isRunning ? 'Stop Testing' : 'Start Testing' }}
         </button>
       </div>
     </div>
@@ -236,7 +229,7 @@
 </template>
 
 <script setup>
-import { ref, computed } from 'vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
 import axios from 'axios'
 
 const props = defineProps({
@@ -250,20 +243,43 @@ const emit = defineEmits(['close', 'success'])
 
 const API_URL = process.env.VUE_APP_API_URL
 
-const testMode = ref('custom')
-const isSubmitting = ref(false)
-const randomCount = ref(10)
+// Testing state
+const isRunning = ref(false)
+const readingCount = ref(0)
+const updateInterval = ref(5) // seconds
+const testingStartTime = ref(null)
+const testingDuration = ref(0)
 
-const customReadings = ref([
-  {
-    ph: '',
-    ec: '',
-    waterTemp: '',
-    airTemp: '',
-    humidity: '',
-    waterLevel: ''
-  }
-])
+// Individual sensor ranges
+const sensorRanges = ref({
+  ph: { min: 6.0, max: 8.0 },
+  ec: { min: 1.0, max: 3.0 },
+  waterTemp: { min: 18.0, max: 26.0 },
+  airTemp: { min: 20.0, max: 30.0 },
+  humidity: { min: 40.0, max: 80.0 },
+  waterLevel: { min: 20.0, max: 100.0 }
+})
+
+// Current test values (received from WebSocket)
+const currentValues = ref({
+  ph: 0,
+  ec: 0,
+  waterTemp: 0,
+  airTemp: 0,
+  humidity: 0,
+  waterLevel: 0
+})
+
+// Timer for duration tracking
+let durationInterval = null
+
+// Validation for sensor ranges
+const isConfigValid = computed(() => {
+  return Object.values(sensorRanges.value).every(range => 
+    range.min !== null && range.max !== null && 
+    parseFloat(range.max) > parseFloat(range.min)
+  )
+})
 
 // Create axios instance with auth interceptor
 const apiClient = axios.create({
@@ -281,145 +297,203 @@ apiClient.interceptors.request.use((config) => {
   return Promise.reject(error)
 })
 
-const addReading = () => {
-  customReadings.value.push({
-    ph: '',
-    ec: '',
-    waterTemp: '',
-    airTemp: '',
-    humidity: '',
-    waterLevel: ''
-  })
-}
-
-const removeReading = (index) => {
-  if (customReadings.value.length > 1) {
-    customReadings.value.splice(index, 1)
-  }
-}
-
 const handleOverlayClick = (e) => {
   if (e.target === e.currentTarget) {
     emit('close')
   }
 }
 
-// Get list of sensors that will be updated for a reading
-const getSensorsToUpdate = (reading) => {
-  const sensors = []
-  if (reading.ph !== '' && reading.ph !== null && reading.ph !== undefined) sensors.push('pH')
-  if (reading.ec !== '' && reading.ec !== null && reading.ec !== undefined) sensors.push('EC')
-  if (reading.waterTemp !== '' && reading.waterTemp !== null && reading.waterTemp !== undefined) sensors.push('Water Temp')
-  if (reading.airTemp !== '' && reading.airTemp !== null && reading.airTemp !== undefined) sensors.push('Air Temp')
-  if (reading.humidity !== '' && reading.humidity !== null && reading.humidity !== undefined) sensors.push('Humidity')
-  if (reading.waterLevel !== '' && reading.waterLevel !== null && reading.waterLevel !== undefined) sensors.push('Water Level')
-  return sensors
-}
-
-// Check if any reading has at least one value
-const hasAnyValues = () => {
-  return customReadings.value.some(reading => 
-    getSensorsToUpdate(reading).length > 0
-  )
-}
-
-// Load current sensor values
-const loadCurrentValues = async () => {
-  try {
-    const response = await apiClient.get('/readings/latest')
-    if (response.data.success && response.data.data && response.data.data.readings) {
-      const readings = response.data.data.readings
+// WebSocket message handler for sensor test updates
+const handleSensorTestUpdate = (data) => {
+  console.log('Sensor test update received:', data)
+  
+  switch (data.type) {
+    case 'testing_started':
+      isRunning.value = true
+      readingCount.value = 0
+      testingStartTime.value = new Date(data.startTime)
+      startDurationTimer()
+      window.showToast('Sensor testing started from another device', 'info')
+      break
       
-      // Update the first reading with current values
-      if (customReadings.value.length > 0) {
-        const reading = customReadings.value[0]
-        reading.ph = readings.ph?.value || ''
-        reading.ec = readings.ec?.value || ''
-        reading.waterTemp = readings.waterTemp?.value || ''
-        reading.airTemp = readings.airTemp?.value || ''
-        reading.humidity = readings.humidity?.value || ''
-        reading.waterLevel = readings.waterLevel?.percentage || readings.waterLevel?.value || ''
+    case 'testing_stopped':
+      isRunning.value = false
+      readingCount.value = data.finalState?.readingCount || readingCount.value
+      testingDuration.value = data.finalState?.duration || testingDuration.value
+      stopDurationTimer()
+      window.showToast('Sensor testing stopped', 'info')
+      break
+      
+    case 'reading_generated':
+      readingCount.value = data.readingCount
+      if (data.values) {
+        currentValues.value = { ...currentValues.value, ...data.values }
       }
+      break
       
-      window.showToast('Current sensor values loaded', 'success')
-    } else {
-      window.showToast('No current sensor data available', 'warning')
-    }
-  } catch (error) {
-    console.error('Error loading current values:', error)
-    window.showToast('Error loading current sensor values', 'error')
+    case 'config_updated':
+      if (data.ranges) {
+        sensorRanges.value = { ...sensorRanges.value, ...data.ranges }
+      }
+      window.showToast('Testing configuration updated', 'info')
+      break
   }
 }
 
-const submitTest = async () => {
+// Start duration timer
+const startDurationTimer = () => {
+  if (durationInterval) clearInterval(durationInterval)
+  
+  durationInterval = setInterval(() => {
+    if (testingStartTime.value) {
+      testingDuration.value = Math.floor((new Date() - testingStartTime.value) / 1000)
+    }
+  }, 1000)
+}
+
+// Stop duration timer
+const stopDurationTimer = () => {
+  if (durationInterval) {
+    clearInterval(durationInterval)
+    durationInterval = null
+  }
+}
+
+// Check current testing status from backend
+const checkTestingStatus = async () => {
   try {
-    isSubmitting.value = true
+    const response = await apiClient.get('/admin/sensor-testing/status')
     
-    let payload = {}
-    
-    if (testMode.value === 'random') {
-      payload = {
-        generateRandom: true,
-        randomCount: parseInt(randomCount.value) || 10
-      }
-    } else {
-      // Filter out readings that have no values
-      const validReadings = customReadings.value.filter(reading => {
-        return getSensorsToUpdate(reading).length > 0
-      })
+    if (response.data.success && response.data.data.active) {
+      isRunning.value = true
+      readingCount.value = response.data.data.readingCount || 0
       
-      if (validReadings.length === 0) {
-        window.showToast('Please provide at least one sensor value', 'warning')
-        return
+      if (response.data.data.startTime) {
+        testingStartTime.value = new Date(response.data.data.startTime)
+        startDurationTimer()
       }
       
-      payload = {
-        sensors: validReadings.map(reading => {
-          const processedReading = {}
-          
-          // Only include non-empty values
-          Object.keys(reading).forEach(key => {
-            const value = reading[key]
-            if (value !== '' && value !== null && value !== undefined) {
-              processedReading[key] = value
-            }
-          })
-          
-          return processedReading
-        }),
-        preserveExisting: true // Flag to indicate we want to preserve existing values
+      if (response.data.data.ranges) {
+        sensorRanges.value = { ...sensorRanges.value, ...response.data.data.ranges }
       }
     }
-    
-    const response = await apiClient.post('/admin/test-sensors', payload)
+  } catch (error) {
+    console.error('Error checking testing status:', error)
+  }
+}
+
+// Start testing via backend API
+const startTesting = async () => {
+  if (!isConfigValid.value) {
+    window.showToast('Please ensure all sensor ranges have valid min/max values', 'warning')
+    return
+  }
+
+  try {
+    const payload = {
+      updateInterval: updateInterval.value,
+      ranges: sensorRanges.value
+    }
+
+    const response = await apiClient.post('/admin/sensor-testing/start', payload)
     
     if (response.data.success) {
-      const message = testMode.value === 'random' 
-        ? `Successfully created ${response.data.data.count} random test readings`
-        : `Successfully created ${response.data.data.count} test readings with selected sensor values`
-      
-      window.showToast(message, 'success')
-      emit('success', response.data.data)
-      emit('close')
+      isRunning.value = true
+      readingCount.value = 0
+      testingStartTime.value = new Date()
+      startDurationTimer()
+      window.showToast('Continuous sensor testing started', 'success')
     }
-    
   } catch (error) {
-    console.error('Error submitting sensor test:', error)
+    console.error('Error starting sensor testing:', error)
     
     if (error.response?.status === 401) {
       window.showToast('Authentication required. Please login again.', 'error')
-    } else if (error.response?.status === 403) {
-      window.showToast('Admin access required for this action.', 'error')
+    } else if (error.response?.data?.message) {
+      window.showToast(`Error: ${error.response.data.message}`, 'error')
     } else {
-      window.showToast(
-        error.response?.data?.message || 'Error running sensor test', 
-        'error'
-      )
+      window.showToast('Error starting sensor testing', 'error')
     }
-  } finally {
-    isSubmitting.value = false
   }
 }
+
+// Stop testing via backend API
+const stopTesting = async () => {
+  try {
+    const response = await apiClient.post('/admin/sensor-testing/stop')
+    
+    if (response.data.success) {
+      isRunning.value = false
+      stopDurationTimer()
+      window.showToast('Sensor testing stopped', 'info')
+    }
+  } catch (error) {
+    console.error('Error stopping sensor testing:', error)
+    
+    if (error.response?.status === 401) {
+      window.showToast('Authentication required. Please login again.', 'error')
+    } else if (error.response?.data?.message) {
+      window.showToast(`Error: ${error.response.data.message}`, 'error')
+    } else {
+      window.showToast('Error stopping sensor testing', 'error')
+    }
+  }
+}
+
+// Toggle testing (single button functionality)
+const toggleTesting = () => {
+  if (isRunning.value) {
+    stopTesting()
+  } else {
+    startTesting()
+  }
+}
+
+// Format duration for display
+const formatDuration = (seconds) => {
+  const hours = Math.floor(seconds / 3600)
+  const mins = Math.floor((seconds % 3600) / 60)
+  const secs = seconds % 60
+  
+  if (hours > 0) {
+    return `${hours}h ${mins}m ${secs}s`
+  } else if (mins > 0) {
+    return `${mins}m ${secs}s`
+  } else {
+    return `${secs}s`
+  }
+}
+
+// WebSocket setup
+let sensorTestUpdateHandler = null
+
+const setupWebSocketListener = () => {
+  // Create a bound handler function
+  sensorTestUpdateHandler = (event) => {
+    handleSensorTestUpdate(event.detail)
+  }
+  
+  // Add event listener
+  window.addEventListener('sensor_test_update', sensorTestUpdateHandler)
+}
+
+const removeWebSocketListener = () => {
+  if (sensorTestUpdateHandler) {
+    window.removeEventListener('sensor_test_update', sensorTestUpdateHandler)
+    sensorTestUpdateHandler = null
+  }
+}
+
+// Component lifecycle
+onMounted(() => {
+  setupWebSocketListener()
+  checkTestingStatus()
+})
+
+onUnmounted(() => {
+  removeWebSocketListener()
+  stopDurationTimer()
+})
 </script>
 
 <style scoped>
@@ -438,7 +512,7 @@ const submitTest = async () => {
 
 .sensor-test-modal {
   width: 90%;
-  max-width: 800px;
+  max-width: 700px;
   max-height: 90vh;
   background: var(--card-bg);
   border-radius: 12px;
@@ -489,95 +563,50 @@ const submitTest = async () => {
   flex: 1;
 }
 
-.test-mode-tabs {
-  display: flex;
-  gap: 0.5rem;
-  margin-bottom: 1.5rem;
-  border-bottom: 2px solid var(--border-color);
+.config-section {
+  margin-bottom: 2rem;
 }
 
-.tab-btn {
-  padding: 0.75rem 1.5rem;
-  background: transparent;
-  border: none;
-  color: var(--text-color-secondary);
-  cursor: pointer;
-  border-bottom: 2px solid transparent;
-  transition: all 0.3s ease;
-  font-weight: 500;
-}
-
-.tab-btn.active {
-  color: var(--accent-color);
-  border-bottom-color: var(--accent-color);
-}
-
-.tab-btn:hover {
+.config-section h5 {
   color: var(--text-color);
-}
-
-.readings-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  margin-bottom: 1rem;
-}
-
-.header-actions {
-  display: flex;
-  gap: 0.5rem;
-}
-
-.sensors-to-update {
-  margin-top: 0.5rem;
-  padding: 0.5rem;
-  background: var(--glass-effect);
-  border-radius: 4px;
-  border: 1px solid var(--border-color);
-}
-
-.alert {
-  padding: 0.75rem 1rem;
-  margin-bottom: 1rem;
-  border: 1px solid transparent;
-  border-radius: 6px;
-}
-
-.alert-info {
-  color: #0c5460;
-  background-color: #d1ecf1;
-  border-color: #bee5eb;
-}
-
-.dark-mode .alert-info {
-  color: #9eeaf9;
-  background-color: rgba(13, 84, 96, 0.2);
-  border-color: #0c5460;
-}
-
-.text-success {
-  color: var(--success-color) !important;
-}
-
-.text-warning {
-  color: var(--warning-color) !important;
-}
-
-.reading-item {
-  border: 1px solid var(--border-color);
-  border-radius: 8px;
-  padding: 1rem;
-  margin-bottom: 1rem;
-  background: var(--glass-effect);
-}
-
-.reading-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
   margin-bottom: 1rem;
   font-weight: 600;
+}
+
+.sensor-config {
+  margin-bottom: 1rem;
+}
+
+.sensor-config h6 {
   color: var(--text-color);
+  margin-bottom: 1rem;
+  font-weight: 600;
+  font-size: 1rem;
+}
+
+.input-group {
+  display: flex;
+  align-items: stretch;
+}
+
+.input-group .form-control {
+  border-radius: 6px 0 0 6px;
+  border-right: none;
+}
+
+.input-group .form-control:last-child {
+  border-radius: 0 6px 6px 0;
+  border-left: none;
+}
+
+.input-group-text {
+  background: var(--glass-effect);
+  border: 1px solid var(--border-color);
+  color: var(--text-color-secondary);
+  padding: 0.75rem 0.5rem;
+  font-weight: 500;
+  border-left: none;
+  border-right: none;
 }
 
 .form-label {
@@ -601,38 +630,29 @@ const submitTest = async () => {
   outline: none;
 }
 
-.form-control::placeholder {
-  color: var(--text-color-secondary);
-}
-
-.random-preview {
+.form-control:disabled {
   background: var(--glass-effect);
-  border-radius: 8px;
-  padding: 1rem;
-  border: 1px solid var(--border-color);
+  opacity: 0.7;
+  cursor: not-allowed;
 }
 
-.random-preview h6 {
-  color: var(--text-color);
-  margin-bottom: 0.75rem;
+.alert {
+  padding: 0.75rem 1rem;
+  margin-bottom: 1rem;
+  border: 1px solid transparent;
+  border-radius: 6px;
 }
 
-.preview-list {
-  list-style: none;
-  padding: 0;
-  margin: 0;
+.alert-info {
+  color: #0c5460;
+  background-color: #d1ecf1;
+  border-color: #bee5eb;
 }
 
-.preview-list li {
-  padding: 0.25rem 0;
-  color: var(--text-color-secondary);
-  font-size: 0.9rem;
-}
-
-.preview-list li::before {
-  content: "•";
-  color: var(--accent-color);
-  margin-right: 0.5rem;
+.dark-mode .alert-info {
+  color: #9eeaf9;
+  background-color: rgba(13, 84, 96, 0.2);
+  border-color: #0c5460;
 }
 
 .modal-footer {
@@ -655,17 +675,6 @@ const submitTest = async () => {
   text-decoration: none;
 }
 
-.btn-primary {
-  background: var(--accent-color);
-  color: white;
-}
-
-.btn-primary:hover:not(:disabled) {
-  background: #369968;
-  transform: translateY(-2px);
-  box-shadow: 0 4px 8px rgba(64, 145, 108, 0.3);
-}
-
 .btn-secondary {
   background: var(--border-color);
   color: var(--text-color);
@@ -676,50 +685,34 @@ const submitTest = async () => {
   transform: translateY(-2px);
 }
 
+.btn-success {
+  background: var(--success-color);
+  color: white;
+}
+
+.btn-success:hover:not(:disabled) {
+  background: #28a745;
+  transform: translateY(-2px);
+  box-shadow: 0 4px 8px rgba(40, 167, 69, 0.3);
+}
+
+.btn-danger {
+  background: var(--danger-color);
+  color: white;
+}
+
+.btn-danger:hover:not(:disabled) {
+  background: #dc3545;
+  transform: translateY(-2px);
+  box-shadow: 0 4px 8px rgba(220, 53, 69, 0.3);
+}
+
 .btn:disabled {
   opacity: 0.6;
   cursor: not-allowed;
 }
 
-.btn-outline-primary {
-  background: transparent;
-  border: 1px solid var(--accent-color);
-  color: var(--accent-color);
-}
-
-.btn-outline-primary:hover {
-  background: var(--accent-color);
-  color: white;
-}
-
-.btn-outline-danger {
-  background: transparent;
-  border: 1px solid var(--danger-color);
-  color: var(--danger-color);
-}
-
-.btn-outline-danger:hover:not(:disabled) {
-  background: var(--danger-color);
-  color: white;
-}
-
-.btn-outline-danger:disabled {
-  opacity: 0.4;
-  cursor: not-allowed;
-}
-
-.form-text {
-  font-size: 0.875rem;
-  color: var(--text-color-secondary);
-  margin-top: 0.25rem;
-}
-
 /* Dark mode adjustments */
-.dark-mode .tab-btn.active {
-  color: #0096c7;
-  border-bottom-color: #0096c7;
-}
-
 .dark-mode .form-control {
   background: var(--card-header-dark);
   border-color: #0096c7;
@@ -731,21 +724,52 @@ const submitTest = async () => {
   box-shadow: 0 0 0 0.2rem rgba(144, 224, 239, 0.25);
 }
 
-.dark-mode .btn-primary {
-  background: linear-gradient(135deg, #0077b6 0%, #0096c7 100%);
+.dark-mode .btn-success {
+  background: linear-gradient(135deg, #20c997 0%, #17a2b8 100%);
 }
 
-.dark-mode .btn-primary:hover:not(:disabled) {
-  background: linear-gradient(135deg, #028dd8 0%, #0ab2eb 100%);
+.dark-mode .btn-success:hover:not(:disabled) {
+  background: linear-gradient(135deg, #1dd1a1 0%, #20c997 100%);
 }
 
-.dark-mode .btn-outline-primary {
-  border-color: #0096c7;
-  color: #0096c7;
+.dark-mode .btn-danger {
+  background: linear-gradient(135deg, #e74c3c 0%, #c0392b 100%);
 }
 
-.dark-mode .btn-outline-primary:hover {
-  background: #0096c7;
-  color: white;
+.dark-mode .btn-danger:hover:not(:disabled) {
+  background: linear-gradient(135deg, #ec7063 0%, #e74c3c 100%);
+}
+
+.test-status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  margin-top: 0.5rem;
+}
+
+.status-item {
+  display: flex;
+  align-items: center;
+  font-size: 0.9rem;
+}
+
+.status-item i {
+  margin-right: 0.25rem;
+}
+
+.text-success {
+  color: #28a745 !important;
+}
+
+/* Responsive design */
+@media (max-width: 768px) {
+  .modal-footer {
+    flex-direction: column;
+  }
+  
+  .test-status {
+    flex-direction: column;
+    gap: 0.5rem;
+  }
 }
 </style>

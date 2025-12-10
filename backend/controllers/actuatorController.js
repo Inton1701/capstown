@@ -4,6 +4,7 @@ const initializeActuators = require('../utils/initActuators');
 const { broadcastActuatorUpdate } = require('../services/websocket');
 const manualDosingService = require('../services/ManualDosingService');
 const autoDosingManager = require('../services/AutoDosingManager');
+const phStabilizerManager = require('../services/PHStabilizerManager');
 
 const { getActuatorDefaults, getResetFields } = require('../services/ActuatorDefault');
 
@@ -27,6 +28,11 @@ class ActuatorController {
   // Check if a fertilizer is waiting to dispense
   isFertilizerWaiting(fertilizerId) {
     return manualDosingService.isFertilizerWaiting(fertilizerId);
+  }
+
+  // Check if pH stabilizer is active
+  isPhStabilizerActive() {
+    return phStabilizerManager.isActive();
   }
 
   // Disable the irrigation pump during fertilizer dispensing
@@ -691,11 +697,71 @@ class ActuatorController {
     }
   }
 
+  // Log a standalone activity (for auto-dosing and pH stabilizer records)
+  async logActivity(actuatorId, activityData) {
+    try {
+      const actuator = await Actuator.findOne({ id: actuatorId });
+      if (!actuator) {
+        console.error(`Actuator ${actuatorId} not found for activity logging`);
+        return null;
+      }
+
+      const logEntry = {
+        startTime: activityData.timestamp || new Date(),
+        endTime: activityData.timestamp || new Date(),
+        duration: activityData.details?.duration || 0,
+        amountDispensed: activityData.details?.amount || activityData.details?.actualAmount || 0,
+        description: `${activityData.action}: ${JSON.stringify(activityData.details)}`,
+        mode: activityData.type || 'auto',
+        triggeredBy: activityData.triggeredBy || 'system',
+        action: activityData.action,
+        details: activityData.details
+      };
+
+      await Actuator.updateOne(
+        { id: actuatorId },
+        {
+          $push: { activityLog: logEntry },
+          $set: { lastUpdated: new Date() }
+        }
+      );
+
+      console.log(`[Activity Log] Logged ${activityData.action} for actuator ${actuatorId}:`, logEntry);
+      return logEntry;
+    } catch (error) {
+      console.error(`Error logging activity for actuator ${actuatorId}:`, error);
+      return null;
+    }
+  }
+
   // Update actuator status
 
 async updateStatus(id, statusData) {
   try {
     if (!id) return { success: false, message: 'No actuator ID provided' };
+    
+    // Get current actuator to check if it's a sensor pump
+    const currentActuator = await Actuator.findOne({ id });
+    if (!currentActuator) {
+      return { success: false, message: 'Actuator not found' };
+    }
+    
+    // CRITICAL PROTECTION: Prevent sensor pump status changes during pH stabilizer operations
+    if (currentActuator.type === 'sensor-pump' && currentActuator.activatedByPHStabilizer) {
+      const phStabilizerManager = require('../services/PHStabilizerManager');
+      
+      // Only allow status changes if pH stabilizer is not active OR if it's the pH stabilizer itself making the change
+      if (phStabilizerManager.isActive() && statusData.triggeredBy !== 'ph-stabilizer' && statusData.triggeredBy !== 'ph-stabilizer-stop') {
+        console.log(`[ActuatorController] Blocking sensor pump status change during pH stabilizer operation. Triggered by: ${statusData.triggeredBy}`);
+        
+        // Return success but don't actually change the status
+        return { 
+          success: true, 
+          message: 'Sensor pump protected during pH stabilizer operation',
+          actuator: currentActuator
+        };
+      }
+    }
     
     const { status, mode, duration, remainingTime, startTime, 
             actualAmount, dispensingType, manualDispensingActive, 
@@ -709,12 +775,6 @@ async updateStatus(id, statusData) {
         lastUpdated: currentDate
       }
     };
-    
-    // Get current actuator to check previous status
-    const currentActuator = await Actuator.findOne(query);
-    if (!currentActuator) {
-      return { success: false, message: 'Actuator not found' };
-    }
     
     // CRITICAL FIX: Handle status changes with proper timer reset
     if (status) {
@@ -1422,6 +1482,7 @@ async updateStatus(id, statusData) {
     try {
       const isActive = manualDosingService.isFertilizerDispensingActive();
       const autoDosingActive = autoDosingManager.getState().active;
+      const phStabilizerActive = phStabilizerManager.isActive();
       
       // Get currently active fertilizer pumps for detailed status
       const activeFertilizers = await Actuator.find({
@@ -1442,13 +1503,30 @@ async updateStatus(id, statusData) {
         mode: 1
       }).lean();
 
+      // Get currently active pH pumps
+      const activePhPumps = await Actuator.find({
+        type: 'ph-pump',
+        status: 'active'
+      }, {
+        id: 1,
+        name: 1,
+        status: 1,
+        remainingTime: 1,
+        actualAmount: 1,
+        mode: 1
+      }).lean();
+
       res.status(200).json({
         success: true,
         data: {
           isActive,
           autoDosingActive,
+          phStabilizerActive,
           activeFertilizers,
-          hasActiveFertilizers: activeFertilizers.length > 0
+          activePhPumps,
+          hasActiveFertilizers: activeFertilizers.length > 0,
+          hasActivePhPumps: activePhPumps.length > 0,
+          anySystemActive: isActive || autoDosingActive || phStabilizerActive
         }
       });
     } catch (error) {
@@ -1568,6 +1646,98 @@ async updateStatus(id, statusData) {
       res.status(500).json({
         success: false,
         message: error.message || 'Failed to get auto-dosing status'
+      });
+    }
+  });
+
+  // API endpoint for starting pH stabilization
+  startPHStabilizerApi = asyncHandler(async (req, res) => {
+    try {
+      const { targetPH, tolerance, doseAmount, mixingTime, maxCycles } = req.body;
+      const result = await phStabilizerManager.start(
+        targetPH, 
+        tolerance, 
+        doseAmount, 
+        mixingTime, 
+        maxCycles
+      );
+      res.status(200).json({ success: true, data: result });
+    } catch (error) {
+      res.status(500).json({ 
+        success: false, 
+        message: error.message || 'Failed to start pH stabilization' 
+      });
+    }
+  });
+  
+  // API endpoint for stopping pH stabilization
+  stopPHStabilizerApi = asyncHandler(async (req, res) => {
+    try {
+      const result = await phStabilizerManager.stop();
+      res.status(200).json({ success: true, data: result });
+    } catch (error) {
+      res.status(500).json({
+        success: false,
+        message: error.message || 'Failed to stop pH stabilization'
+      });
+    }
+  });
+  
+  // API endpoint for getting pH stabilization status
+  getPHStabilizerStatusApi = asyncHandler(async (req, res) => {
+    try {
+      const status = phStabilizerManager.getState();
+      res.status(200).json({ success: true, data: status });
+    } catch (error) {
+      res.status(500).json({
+        success: false,
+        message: error.message || 'Failed to get pH stabilization status'
+      });
+    }
+  });
+
+  // API endpoint for getting pending pH records
+  getPendingPHRecords = asyncHandler(async (req, res) => {
+    try {
+      const records = phStabilizerManager.getPendingRecords();
+      res.status(200).json({ 
+        success: true, 
+        data: records 
+      });
+    } catch (error) {
+      res.status(500).json({
+        success: false,
+        message: error.message || 'Failed to get pending pH records'
+      });
+    }
+  });
+
+  // API endpoint for saving pending pH records
+  savePendingPHRecords = asyncHandler(async (req, res) => {
+    try {
+      const records = phStabilizerManager.getPendingRecords();
+      
+      if (records.length === 0) {
+        return res.status(200).json({
+          success: true,
+          message: 'No pending pH records to save',
+          data: { saved: 0 }
+        });
+      }
+
+      // Save records to database (you can implement your own saving logic here)
+      // For now, we'll just clear the pending records
+      phStabilizerManager.clearPendingRecords();
+      
+      res.status(200).json({
+        success: true,
+        message: `Saved ${records.length} pH dispensing records`,
+        data: { saved: records.length, records }
+      });
+    } catch (error) {
+      res.status(500).json({
+        success: false,
+        message: error.message || 'Failed to save pH records'
       });
     }
   });

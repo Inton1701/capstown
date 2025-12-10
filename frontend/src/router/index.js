@@ -102,6 +102,15 @@ const router = createRouter({
   routes
 })
 
+// Cache token validation to avoid repeated API calls
+let tokenValidationCache = {
+  token: null,
+  isValid: false,
+  timestamp: 0
+}
+
+const CACHE_DURATION = 5 * 60 * 1000 // 5 minutes
+
 // Enhanced navigation guard with JWT and permissions
 router.beforeEach(async (to, from, next) => {
   const token = localStorage.getItem('authToken')
@@ -116,23 +125,35 @@ router.beforeEach(async (to, from, next) => {
   
   // Handle login page access
   if (to.path === '/login') {
-    // Always allow access to login page
-    // If user has valid token, redirect to home
-    if (token && await isTokenValid(token)) {
-      console.log('Valid token found, redirecting to home')
-      next('/home')
-    } else {
-      // Clear any invalid/expired token data
-      if (token) {
-        console.log('Invalid token found, clearing auth data')
-        localStorage.removeItem('authToken')
-        localStorage.removeItem('currentUser')
-        localStorage.removeItem('isAuthenticated')
-        localStorage.removeItem('authMethod')
-        localStorage.removeItem('isMasterAccess')
+    // Only validate token if coming from external navigation or refresh
+    if (token && from.path !== '/login') {
+      // Check cache first
+      const now = Date.now()
+      if (tokenValidationCache.token === token && 
+          (now - tokenValidationCache.timestamp) < CACHE_DURATION) {
+        if (tokenValidationCache.isValid) {
+          console.log('Valid cached token, redirecting to home')
+          next('/home')
+          return
+        }
+      } else if (await isTokenValid(token)) {
+        console.log('Valid token found, redirecting to home')
+        next('/home')
+        return
       }
-      next()
     }
+    
+    // Clear any invalid/expired token data
+    if (token) {
+      console.log('Invalid token found, clearing auth data')
+      localStorage.removeItem('authToken')
+      localStorage.removeItem('currentUser')
+      localStorage.removeItem('isAuthenticated')
+      localStorage.removeItem('authMethod')
+      localStorage.removeItem('isMasterAccess')
+      tokenValidationCache = { token: null, isValid: false, timestamp: 0 }
+    }
+    next()
     return
   }
 
@@ -150,14 +171,33 @@ router.beforeEach(async (to, from, next) => {
       return
     }
 
-    // Verify token
-    if (!(await isTokenValid(token))) {
+    // Only validate token if cache is expired or token changed
+    const now = Date.now()
+    let isValid = false
+    
+    if (tokenValidationCache.token === token && 
+        (now - tokenValidationCache.timestamp) < CACHE_DURATION) {
+      // Use cached validation
+      isValid = tokenValidationCache.isValid
+      console.log('Using cached token validation:', isValid)
+    } else {
+      // Validate and update cache
+      isValid = await isTokenValid(token)
+      tokenValidationCache = {
+        token,
+        isValid,
+        timestamp: now
+      }
+    }
+
+    if (!isValid) {
       console.log('Invalid token for protected route, clearing auth and redirecting to login')
       localStorage.removeItem('authToken')
       localStorage.removeItem('currentUser')
       localStorage.removeItem('isAuthenticated')
       localStorage.removeItem('authMethod')
       localStorage.removeItem('isMasterAccess')
+      tokenValidationCache = { token: null, isValid: false, timestamp: 0 }
       next('/login')
       return
     }

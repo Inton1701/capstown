@@ -155,203 +155,211 @@ const SensorController = {
             });
         }
     }),
-  
-storeSensorData: asyncHandler(async (req, res) => {
-    // Extract fields sent by the ESP
-    const { readings = {} } = req.body;
 
-    // Validate required fields
-    if (
-        readings.waterTemp === undefined ||
-        readings.ec === undefined ||
-        readings.ph === undefined ||
-        readings.waterLevel === undefined
-    ) {
-        return res.status(400).json({
-            success: false,
-            message: 'Missing required sensor readings (waterTemp, ec, ph, level)'
-        });
-    }
+    storeSensorData: asyncHandler(async (req, res) => {
+        // Extract fields sent by the ESP
+        const { readings = {} } = req.body;
 
-    // Check if we should throttle based on save interval setting
-    try {
-        const Settings = require('../models/Settings');
-        const settings = await Settings.getOrCreateDefault();
-        const saveInterval = settings.dataManagement?.readingSaveInterval || 5; // Default to 5 seconds
-        
-        // Get the last reading timestamp
-        const lastReading = await Sensor.findOne().sort({ timestamp: -1 });
-        
-        if (lastReading) {
-            const timeSinceLastSave = (new Date() - new Date(lastReading.timestamp)) / 1000;
-            
-            // If not enough time has passed, skip saving but still return success
-            if (timeSinceLastSave < saveInterval) {
-                return res.status(200).json({ 
-                    success: true, 
-                    message: `Reading throttled - save interval is ${saveInterval}s, last save was ${Math.round(timeSinceLastSave)}s ago`,
-                    throttled: true
-                });
-            }
+        // Validate required fields
+        if (
+            readings.waterTemp === undefined ||
+            readings.ec === undefined ||
+            readings.ph === undefined ||
+            readings.waterLevel === undefined
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: 'Missing required sensor readings (waterTemp, ec, ph, level)'
+            });
         }
-    } catch (settingsError) {
-        // If we can't get settings, continue with normal behavior
-        console.warn('Could not fetch save interval settings, proceeding with save:', settingsError.message);
-    }
 
-    // Check if pH voltage is included
-    const ph_voltage = readings.ph_voltage !== undefined ? parseFloat(readings.ph_voltage) : undefined;
-    let ph_value = parseFloat(readings.ph);
+        // Check if we should throttle database saves based on save interval setting
+        let shouldSaveToDatabase = true;
+        let saveInterval = 5; // Default to 5 seconds
+        let timeSinceLastSave = 0;
 
-    // Validate and clamp pH value to valid range
-    if (isNaN(ph_value) || ph_value < 0 || ph_value > 14) {
-        ph_value = 0; // Set to 0 for uncalibrated/invalid readings
-    }
+        try {
+            const Settings = require('../models/Settings');
+            const settings = await Settings.getOrCreateDefault();
+            saveInterval = settings.dataManagement?.readingSaveInterval || 5;
 
-    // Check if EC is an object with nested values
-    let ec_value, ec_raw_adc, ec_voltage;
+            // Get the last reading timestamp
+            const lastReading = await Sensor.findOne().sort({ timestamp: -1 });
 
-    if (typeof readings.ec === 'object') {
-        // Extract values from object structure
-        ec_value = readings.ec.value !== undefined ? parseFloat(readings.ec.value) : undefined;
-        ec_raw_adc = readings.ec.raw_adc !== undefined ? parseFloat(readings.ec.raw_adc) : undefined;
-        ec_voltage = readings.ec.voltage !== undefined ? parseFloat(readings.ec.voltage) : undefined;
-    } else {
-        // Handle flat structure for backward compatibility
-        ec_value = parseFloat(readings.ec);
-        ec_raw_adc = readings.ec_raw_adc !== undefined ? parseFloat(readings.ec_raw_adc) : undefined;
-        ec_voltage = undefined;
-    }
+            if (lastReading) {
+                timeSinceLastSave = (new Date() - new Date(lastReading.timestamp)) / 1000;
 
-    // Validate EC value
-    if (isNaN(ec_value) || ec_value < 0) {
-        ec_value = 0;
-    }
-
-    // Validate water temperature
-    let water_temp = parseFloat(readings.waterTemp);
-    if (isNaN(water_temp) || water_temp < -50 || water_temp > 100) {
-        water_temp = 0;
-    }
-
-    // Validate water level
-    let water_level = parseFloat(readings.waterLevel);
-    if (isNaN(water_level) || water_level < 0) {
-        water_level = 0;
-    }
-
-    // Helper function to get sensor status
-    const getSensorStatus = async (sensorType, value) => {
-        return await SensorConfig.getSensorStatus(sensorType, value);
-    };
-
-    // Get the latest reading to preserve air temp and humidity values
-    const latestReading = await Sensor.findOne().sort({ timestamp: -1 });
-    
-    // Build the reading object with validated values
-    const readingsObject = {
-        waterTemp: {
-            value: water_temp,
-            status: await getSensorStatus('waterTemp', water_temp)
-        },
-        ec: {
-            value: ec_value,
-            raw_adc: ec_raw_adc,
-            voltage: ec_voltage,
-            status: await getSensorStatus('ec', ec_value)
-        },
-        ph: {
-            value: ph_value,
-            raw_adc: readings.ph_raw_adc !== undefined ? parseFloat(readings.ph_raw_adc) : undefined,
-            voltage: ph_voltage,
-            status: await getSensorStatus('ph', ph_value)
-        },
-        waterLevel: {
-            value: water_level,
-            status: await getSensorStatus('waterLevel', water_level)
-        }
-    };
-    
-    // Calculate water level percentage if calibration exists
-    const waterCalibration = await WaterCalibration.findOne({ isActive: true });
-    if (waterCalibration && water_level > 0) {
-        const percentage = waterCalibration.calculateWaterPercentage(water_level);
-        readingsObject.waterLevel.percentage = percentage;
-        
-        // Update status based on percentage instead of raw distance
-        readingsObject.waterLevel.status = await getSensorStatus('waterLevel', percentage);
-    }
-    
-    // Handle air temperature and humidity with timeout check
-    const SENSOR_TIMEOUT = 10000; // 10 seconds timeout
-    const now = new Date();
-    
-    if (latestReading && latestReading.readings) {
-        // Check for air temperature
-        if (readings.airTemp !== undefined) {
-            // Use new value if provided
-            const airTemp = parseFloat(readings.airTemp);
-            if (!isNaN(airTemp)) {
-                readingsObject.airTemp = {
-                    value: airTemp,
-                    status: await getSensorStatus('airTemp', airTemp),
-                    timestamp: now
-                };
+                // If not enough time has passed, skip database save but continue with realtime broadcast
+                if (timeSinceLastSave < saveInterval) {
+                    shouldSaveToDatabase = false;
+                }
             }
-        } else if (latestReading.readings.airTemp && latestReading.readings.airTemp.value) {
-            // Check if the previous reading is not too old
-            const lastTimestamp = latestReading.readings.airTemp.timestamp || latestReading.timestamp;
-            const timeDiff = now - new Date(lastTimestamp);
-            
-            if (timeDiff <= SENSOR_TIMEOUT) {
-                // Preserve recent value
-                readingsObject.airTemp = {
-                    value: latestReading.readings.airTemp.value,
-                    status: await getSensorStatus('airTemp', latestReading.readings.airTemp.value),
-                    timestamp: lastTimestamp
-                };
+        } catch (settingsError) {
+            // If we can't get settings, continue with normal behavior
+            console.warn('Could not fetch save interval settings, proceeding with save:', settingsError.message);
+        }
+
+        // Check if pH voltage is included
+        const ph_voltage = readings.ph_voltage !== undefined ? parseFloat(readings.ph_voltage) : undefined;
+        let ph_value = parseFloat(readings.ph);
+
+        // Validate and clamp pH value to valid range
+        if (isNaN(ph_value) || ph_value < 0 || ph_value > 14) {
+            ph_value = 0; // Set to 0 for uncalibrated/invalid readings
+        }
+
+        // Check if EC is an object with nested values
+        let ec_value, ec_raw_adc, ec_voltage;
+
+        if (typeof readings.ec === 'object') {
+            // Extract values from object structure
+            ec_value = readings.ec.value !== undefined ? parseFloat(readings.ec.value) : undefined;
+            ec_raw_adc = readings.ec.raw_adc !== undefined ? parseFloat(readings.ec.raw_adc) : undefined;
+            ec_voltage = readings.ec.voltage !== undefined ? parseFloat(readings.ec.voltage) : undefined;
+        } else {
+            // Handle flat structure for backward compatibility
+            ec_value = parseFloat(readings.ec);
+            ec_raw_adc = readings.ec_raw_adc !== undefined ? parseFloat(readings.ec_raw_adc) : undefined;
+            ec_voltage = undefined;
+        }
+
+        // Validate EC value
+        if (isNaN(ec_value) || ec_value < 0) {
+            ec_value = 0;
+        }
+
+        // Validate water temperature
+        let water_temp = parseFloat(readings.waterTemp);
+        if (isNaN(water_temp) || water_temp < -50 || water_temp > 100) {
+            water_temp = 0;
+        }
+
+        // Validate water level
+        let water_level = parseFloat(readings.waterLevel);
+        if (isNaN(water_level) || water_level < 0) {
+            water_level = 0;
+        }
+
+        // Helper function to get sensor status
+        const getSensorStatus = async (sensorType, value) => {
+            return await SensorConfig.getSensorStatus(sensorType, value);
+        };
+
+        // Get the latest reading to preserve air temp and humidity values
+        const latestReading = await Sensor.findOne().sort({ timestamp: -1 });
+
+        // Build the reading object with validated values
+        const readingsObject = {
+            waterTemp: {
+                value: water_temp,
+                status: await getSensorStatus('waterTemp', water_temp)
+            },
+            ec: {
+                value: ec_value,
+                raw_adc: ec_raw_adc,
+                voltage: ec_voltage,
+                status: await getSensorStatus('ec', ec_value)
+            },
+            ph: {
+                value: ph_value,
+                raw_adc: readings.ph_raw_adc !== undefined ? parseFloat(readings.ph_raw_adc) : undefined,
+                voltage: ph_voltage,
+                status: await getSensorStatus('ph', ph_value)
+            },
+            waterLevel: {
+                value: water_level,
+                status: await getSensorStatus('waterLevel', water_level)
+            }
+        };
+
+        // Calculate water level percentage if calibration exists
+        const waterCalibration = await WaterCalibration.findOne({ isActive: true });
+        if (waterCalibration && water_level > 0) {
+            const percentage = waterCalibration.calculateWaterPercentage(water_level);
+            readingsObject.waterLevel.percentage = percentage;
+
+            // Update status based on percentage instead of raw distance
+            readingsObject.waterLevel.status = await getSensorStatus('waterLevel', percentage);
+        }
+
+        // Handle air temperature and humidity with timeout check
+        const SENSOR_TIMEOUT = 10000; // 10 seconds timeout
+        const now = new Date();
+
+        if (latestReading && latestReading.readings) {
+            // Check for air temperature
+            if (readings.airTemp !== undefined) {
+                // Use new value if provided
+                const airTemp = parseFloat(readings.airTemp);
+                if (!isNaN(airTemp)) {
+                    readingsObject.airTemp = {
+                        value: airTemp,
+                        status: await getSensorStatus('airTemp', airTemp),
+                        timestamp: now
+                    };
+                }
+            } else if (latestReading.readings.airTemp && latestReading.readings.airTemp.value) {
+                // Check if the previous reading is not too old
+                const lastTimestamp = latestReading.readings.airTemp.timestamp || latestReading.timestamp;
+                const timeDiff = now - new Date(lastTimestamp);
+
+                if (timeDiff <= SENSOR_TIMEOUT) {
+                    // Preserve recent value
+                    readingsObject.airTemp = {
+                        value: latestReading.readings.airTemp.value,
+                        status: await getSensorStatus('airTemp', latestReading.readings.airTemp.value),
+                        timestamp: lastTimestamp
+                    };
+                } else {
+                    // Reset to 0 if too old
+                    readingsObject.airTemp = {
+                        value: 0,
+                        status: await getSensorStatus('airTemp', 0),
+                        timestamp: now
+                    };
+                }
             } else {
-                // Reset to 0 if too old
+                // No previous reading, set to 0
                 readingsObject.airTemp = {
                     value: 0,
                     status: await getSensorStatus('airTemp', 0),
                     timestamp: now
                 };
             }
-        } else {
-            // No previous reading, set to 0
-            readingsObject.airTemp = {
-                value: 0,
-                status: await getSensorStatus('airTemp', 0),
-                timestamp: now
-            };
-        }
-        
-        // Check for humidity
-        if (readings.humidity !== undefined) {
-            // Use new value if provided
-            const humidity = parseFloat(readings.humidity);
-            if (!isNaN(humidity)) {
-                readingsObject.humidity = {
-                    value: humidity,
-                    status: await getSensorStatus('humidity', humidity),
-                    timestamp: now
-                };
-            }
-        } else if (latestReading.readings.humidity && latestReading.readings.humidity.value) {
-            // Check if the previous reading is not too old
-            const lastTimestamp = latestReading.readings.humidity.timestamp || latestReading.timestamp;
-            const timeDiff = now - new Date(lastTimestamp);
-            
-            if (timeDiff <= SENSOR_TIMEOUT) {
-                // Preserve recent value
-                readingsObject.humidity = {
-                    value: latestReading.readings.humidity.value,
-                    status: await getSensorStatus('humidity', latestReading.readings.humidity.value),
-                    timestamp: lastTimestamp
-                };
+
+            // Check for humidity
+            if (readings.humidity !== undefined) {
+                // Use new value if provided
+                const humidity = parseFloat(readings.humidity);
+                if (!isNaN(humidity)) {
+                    readingsObject.humidity = {
+                        value: humidity,
+                        status: await getSensorStatus('humidity', humidity),
+                        timestamp: now
+                    };
+                }
+            } else if (latestReading.readings.humidity && latestReading.readings.humidity.value) {
+                // Check if the previous reading is not too old
+                const lastTimestamp = latestReading.readings.humidity.timestamp || latestReading.timestamp;
+                const timeDiff = now - new Date(lastTimestamp);
+
+                if (timeDiff <= SENSOR_TIMEOUT) {
+                    // Preserve recent value
+                    readingsObject.humidity = {
+                        value: latestReading.readings.humidity.value,
+                        status: await getSensorStatus('humidity', latestReading.readings.humidity.value),
+                        timestamp: lastTimestamp
+                    };
+                } else {
+                    // Reset to 0 if too old
+                    readingsObject.humidity = {
+                        value: 0,
+                        status: await getSensorStatus('humidity', 0),
+                        timestamp: now
+                    };
+                }
             } else {
-                // Reset to 0 if too old
+                // No previous reading, set to 0
                 readingsObject.humidity = {
                     value: 0,
                     status: await getSensorStatus('humidity', 0),
@@ -359,57 +367,64 @@ storeSensorData: asyncHandler(async (req, res) => {
                 };
             }
         } else {
-            // No previous reading, set to 0
+            // No previous readings, initialize air temp and humidity to 0
+            readingsObject.airTemp = {
+                value: 0,
+                status: await getSensorStatus('airTemp', 0),
+                timestamp: now
+            };
             readingsObject.humidity = {
                 value: 0,
                 status: await getSensorStatus('humidity', 0),
                 timestamp: now
             };
         }
-    } else {
-        // No previous readings, initialize air temp and humidity to 0
-        readingsObject.airTemp = {
-            value: 0,
-            status: await getSensorStatus('airTemp', 0),
-            timestamp: now
-        };
-        readingsObject.humidity = {
-            value: 0,
-            status: await getSensorStatus('humidity', 0),
-            timestamp: now
-        };
-    }
 
-    const reading = await Sensor.create({
-        deviceId: 'SENSOR001',
-        readings: readingsObject,
-        timestamp: new Date()
-    });
+        // Always broadcast realtime update via WebSocket (regardless of save interval)
+        try {
+            const { broadcastSensorUpdate } = require('../services/websocket');
+            broadcastSensorUpdate(readingsObject);
+        } catch (wsError) {
+            // WebSocket broadcast failed silently
+        }
 
-    // Broadcast realtime update via WebSocket
-    try {
-        const { broadcastSensorUpdate } = require('../services/websocket');
-        broadcastSensorUpdate(readingsObject);
-    } catch (wsError) {
-        // WebSocket broadcast failed silently
-    }
+        let reading = null;
+        let responseMessage = 'Sensor data processed successfully';
 
-    // Check sensor status and create notifications if needed
-    try {
-        await NotificationController.checkSensorStatus(reading.readings);
-    } catch (notificationError) {
-        // Don't fail the sensor data storage if notification fails
-    }
+        // Only save to database if save interval has passed
+        if (shouldSaveToDatabase) {
+            reading = await Sensor.create({
+                deviceId: 'SENSOR001',
+                readings: readingsObject,
+                timestamp: new Date()
+            });
 
-    res.status(201).json({ success: true, data: reading });
-}),
+            // Check sensor status and create notifications if needed (only when saving)
+            try {
+                await NotificationController.checkSensorStatus(reading.readings);
+            } catch (notificationError) {
+                // Don't fail the sensor data storage if notification fails
+            }
+
+            responseMessage = 'Sensor data saved to database and broadcasted';
+        } else {
+            responseMessage = `Reading throttled - save interval is ${saveInterval}s, last save was ${Math.round(timeSinceLastSave)}s ago. Realtime data broadcasted.`;
+        }
+
+        res.status(shouldSaveToDatabase ? 201 : 200).json({
+            success: true,
+            data: reading || { readings: readingsObject, timestamp: new Date(), throttled: !shouldSaveToDatabase },
+            message: responseMessage,
+            throttled: !shouldSaveToDatabase
+        });
+    }),
 
     getHistoricalData: asyncHandler(async (req, res) => {
         try {
             const { from, to, limit = 1000 } = req.query;
-            
+
             let query = {};
-            
+
             // Build date range query if provided
             if (from || to) {
                 query.timestamp = {};
@@ -423,11 +438,11 @@ storeSensorData: asyncHandler(async (req, res) => {
                     query.timestamp.$lte = toDate;
                 }
             }
-            
+
             const readings = await Sensor.find(query)
                 .sort({ timestamp: -1 })
                 .limit(parseInt(limit));
-                
+
             res.json({ success: true, data: readings });
         } catch (error) {
             res.status(500).json({
@@ -441,9 +456,9 @@ storeSensorData: asyncHandler(async (req, res) => {
     downloadReadings: asyncHandler(async (req, res) => {
         try {
             const { from, to } = req.query;
-            
+
             let query = {};
-            
+
             // Build date range query if provided
             if (from || to) {
                 query.timestamp = {};
@@ -457,7 +472,7 @@ storeSensorData: asyncHandler(async (req, res) => {
                     query.timestamp.$lte = toDate;
                 }
             }
-            
+
             const readings = await Sensor.find(query).sort({ timestamp: -1 });
             res.json({ success: true, data: readings });
         } catch (error) {
@@ -517,7 +532,7 @@ storeSensorData: asyncHandler(async (req, res) => {
             if (latestReading && latestReading.readings) {
                 const lastReadingTime = new Date(latestReading.timestamp);
                 const timeDiff = now - lastReadingTime;
-                
+
                 // Only preserve if readings are recent (within timeout)
                 if (timeDiff <= SENSOR_TIMEOUT) {
                     if (latestReading.readings.ph && latestReading.readings.ph.value !== undefined) {
@@ -555,13 +570,13 @@ storeSensorData: asyncHandler(async (req, res) => {
                 status: await getSensorStatus('airTemp', parseFloat(airTemp)),
                 timestamp: now // Add current timestamp
             };
-            
+
             const humidityData = {
                 value: parseFloat(humidity),
                 status: await getSensorStatus('humidity', parseFloat(humidity)),
                 timestamp: now // Add current timestamp
             };
-            
+
             // Create a new reading with updated air temp and humidity
             const reading = await Sensor.create({
                 deviceId: 'SENSOR001',
@@ -572,7 +587,7 @@ storeSensorData: asyncHandler(async (req, res) => {
                 },
                 timestamp: new Date()
             });
-            
+
             // Broadcast the air temp and humidity update via WebSocket
             try {
                 const { broadcastTempHumUpdate } = require('../services/websocket');
@@ -2169,237 +2184,188 @@ storeSensorData: asyncHandler(async (req, res) => {
     // Add this new method for admin sensor testing
     testSensors: asyncHandler(async (req, res) => {
         try {
-            const { sensors, generateRandom, randomCount, preserveExisting } = req.body;
+            const { readings = {} } = req.body;
 
-            // Validate input
-            if (!sensors && !generateRandom) {
+            // Validate that at least one reading is provided
+            if (!readings.ph && !readings.ec && !readings.waterTemp && !readings.waterLevel &&
+                !readings.airTemp && !readings.humidity) {
                 return res.status(400).json({
                     success: false,
-                    message: 'Either sensors data or generateRandom flag must be provided'
+                    message: 'At least one sensor reading must be provided'
                 });
             }
 
-            const createdReadings = [];
+            // Helper function to get sensor status
+            const getSensorStatus = async (sensorType, value) => {
+                return await SensorConfig.getSensorStatus(sensorType, value);
+            };
 
-            if (generateRandom) {
-                const count = randomCount || 1;
-                const sensorLimits = await SensorConfig.getSensorLimits();
-                const limitsMap = {};
+            // Get the latest reading to preserve values not being tested
+            const latestReading = await Sensor.findOne().sort({ timestamp: -1 });
 
-                sensorLimits.forEach(limit => {
-                    limitsMap[limit.sensorType] = limit;
-                });
+            // Build the reading object, preserving existing values where not provided
+            const readingsObject = {};
 
-                // Helper function to generate realistic values within limits
-                const generateValue = (sensorType, defaultMin, defaultMax) => {
-                    const limits = limitsMap[sensorType];
-                    const min = limits ? limits.minValue : defaultMin;
-                    const max = limits ? limits.maxValue : defaultMax;
-                    return parseFloat((Math.random() * (max - min) + min).toFixed(2));
-                };
-
-                // Helper function to get sensor status
-                const getSensorStatus = async (sensorType, value) => {
-                    return await SensorConfig.getSensorStatus(sensorType, value);
-                };
-
-                // Generate random readings
-                for (let i = 0; i < count; i++) {
-                    const timestamp = new Date(Date.now() - (i * 1000)); // 1 second apart
-
-                    const phValue = generateValue('ph', 5.5, 8.5);
-                    const ecValue = generateValue('ec', 0.5, 3.0);
-                    const waterTempValue = generateValue('waterTemp', 18, 28);
-                    const airTempValue = generateValue('airTemp', 18, 35);
-                    const humidityValue = generateValue('humidity', 40, 90);
-                    const waterLevelValue = generateValue('waterLevel', 10, 100);
-
-                    const newReading = await Sensor.create({
-                        deviceId: 'ADMIN_TEST',
-                        readings: {
-                            ph: {
-                                value: phValue,
-                                voltage: parseFloat((Math.random() * 3 + 1).toFixed(3)), // Random voltage 1-4V
-                                raw_adc: Math.floor(Math.random() * 4095), // Random ADC 0-4095
-                                status: await getSensorStatus('ph', phValue)
-                            },
-                            ec: {
-                                value: ecValue,
-                                raw_adc: Math.floor(Math.random() * 4095),
-                                voltage: parseFloat((Math.random() * 3 + 1).toFixed(3)),
-                                status: await getSensorStatus('ec', ecValue)
-                            },
-                            waterTemp: {
-                                value: waterTempValue,
-                                status: await getSensorStatus('waterTemp', waterTempValue)
-                            },
-                            airTemp: {
-                                value: airTempValue,
-                                status: await getSensorStatus('airTemp', airTempValue)
-                            },
-                            humidity: {
-                                value: humidityValue,
-                                status: await getSensorStatus('humidity', humidityValue)
-                            },
-                            waterLevel: {
-                                value: waterLevelValue,
-                                percentage: waterLevelValue,
-                                status: await getSensorStatus('waterLevel', waterLevelValue)
-                            }
-                        },
-                        timestamp
-                    });
-
-                    createdReadings.push(newReading);
+            // Handle pH
+            if (readings.ph !== undefined) {
+                let ph_value = parseFloat(readings.ph);
+                if (isNaN(ph_value) || ph_value < 0 || ph_value > 14) {
+                    ph_value = 0;
                 }
+                readingsObject.ph = {
+                    value: ph_value,
+                    status: await getSensorStatus('ph', ph_value)
+                };
+            } else if (latestReading?.readings?.ph) {
+                readingsObject.ph = latestReading.readings.ph;
             } else {
-                // Process custom sensor values
-                const getSensorStatus = async (sensorType, value) => {
-                    return await SensorConfig.getSensorStatus(sensorType, value);
+                readingsObject.ph = {
+                    value: 0,
+                    status: await getSensorStatus('ph', 0)
+                };
+            }
+
+            // Handle EC
+            if (readings.ec !== undefined) {
+                let ec_value = parseFloat(readings.ec);
+                if (isNaN(ec_value) || ec_value < 0) {
+                    ec_value = 0;
+                }
+                readingsObject.ec = {
+                    value: ec_value,
+                    status: await getSensorStatus('ec', ec_value)
+                };
+            } else if (latestReading?.readings?.ec) {
+                readingsObject.ec = latestReading.readings.ec;
+            } else {
+                readingsObject.ec = {
+                    value: 0,
+                    status: await getSensorStatus('ec', 0)
+                };
+            }
+
+            // Handle Water Temperature
+            if (readings.waterTemp !== undefined) {
+                let water_temp = parseFloat(readings.waterTemp);
+                if (isNaN(water_temp) || water_temp < -50 || water_temp > 100) {
+                    water_temp = 0;
+                }
+                readingsObject.waterTemp = {
+                    value: water_temp,
+                    status: await getSensorStatus('waterTemp', water_temp)
+                };
+            } else if (latestReading?.readings?.waterTemp) {
+                readingsObject.waterTemp = latestReading.readings.waterTemp;
+            } else {
+                readingsObject.waterTemp = {
+                    value: 0,
+                    status: await getSensorStatus('waterTemp', 0)
+                };
+            }
+
+            // Handle Water Level
+            if (readings.waterLevel !== undefined) {
+                let water_level = parseFloat(readings.waterLevel);
+                if (isNaN(water_level) || water_level < 0) {
+                    water_level = 0;
+                }
+                readingsObject.waterLevel = {
+                    value: water_level,
+                    status: await getSensorStatus('waterLevel', water_level)
                 };
 
-                // Get latest reading if preserveExisting is true
-                let latestReading = null;
-                if (preserveExisting) {
-                    latestReading = await Sensor.findOne().sort({ timestamp: -1 });
+                // Calculate water level percentage if calibration exists
+                const waterCalibration = await WaterCalibration.findOne({ isActive: true });
+                if (waterCalibration && water_level > 0) {
+                    const percentage = waterCalibration.calculateWaterPercentage(water_level);
+                    readingsObject.waterLevel.percentage = percentage;
+                    // Update status based on percentage instead of raw distance
+                    readingsObject.waterLevel.status = await getSensorStatus('waterLevel', percentage);
                 }
+            } else if (latestReading?.readings?.waterLevel) {
+                readingsObject.waterLevel = latestReading.readings.waterLevel;
+            } else {
+                readingsObject.waterLevel = {
+                    value: 0,
+                    status: await getSensorStatus('waterLevel', 0)
+                };
+            }
 
-                for (const sensorData of sensors) {
-                    const readings = {};
-
-                    // Start with existing values if preserveExisting is enabled
-                    if (preserveExisting && latestReading && latestReading.readings) {
-                        // Copy existing sensor data as base
-                        const existing = latestReading.readings;
-
-                        if (existing.ph) {
-                            readings.ph = {
-                                value: existing.ph.value,
-                                voltage: existing.ph.voltage || null,
-                                raw_adc: existing.ph.raw_adc || null,
-                                status: await getSensorStatus('ph', existing.ph.value)
-                            };
-                        }
-
-                        if (existing.ec) {
-                            readings.ec = {
-                                value: existing.ec.value,
-                                raw_adc: existing.ec.raw_adc || null,
-                                voltage: existing.ec.voltage || null,
-                                status: await getSensorStatus('ec', existing.ec.value)
-                            };
-                        }
-
-                        if (existing.waterTemp) {
-                            readings.waterTemp = {
-                                value: existing.waterTemp.value,
-                                status: await getSensorStatus('waterTemp', existing.waterTemp.value)
-                            };
-                        }
-
-                        if (existing.airTemp) {
-                            readings.airTemp = {
-                                value: existing.airTemp.value,
-                                status: await getSensorStatus('airTemp', existing.airTemp.value)
-                            };
-                        }
-
-                        if (existing.humidity) {
-                            readings.humidity = {
-                                value: existing.humidity.value,
-                                status: await getSensorStatus('humidity', existing.humidity.value)
-                            };
-                        }
-
-                        if (existing.waterLevel) {
-                            readings.waterLevel = {
-                                value: existing.waterLevel.value,
-                                percentage: existing.waterLevel.percentage || existing.waterLevel.value,
-                                volume: existing.waterLevel.volume,
-                                totalVolume: existing.waterLevel.totalVolume,
-                                status: await getSensorStatus('waterLevel', existing.waterLevel.percentage || existing.waterLevel.value)
-                            };
-                        }
-                    }
-
-                    // Override with provided values
-                    if (sensorData.ph !== undefined) {
-                        readings.ph = {
-                            value: parseFloat(sensorData.ph),
-                            voltage: sensorData.ph_voltage ? parseFloat(sensorData.ph_voltage) : (readings.ph?.voltage || null),
-                            raw_adc: sensorData.ph_raw_adc ? parseInt(sensorData.ph_raw_adc) : (readings.ph?.raw_adc || null),
-                            status: await getSensorStatus('ph', parseFloat(sensorData.ph))
-                        };
-                    }
-
-                    if (sensorData.ec !== undefined) {
-                        readings.ec = {
-                            value: parseFloat(sensorData.ec),
-                            raw_adc: sensorData.ec_raw_adc ? parseInt(sensorData.ec_raw_adc) : (readings.ec?.raw_adc || null),
-                            voltage: sensorData.ec_voltage ? parseFloat(sensorData.ec_voltage) : (readings.ec?.voltage || null),
-                            status: await getSensorStatus('ec', parseFloat(sensorData.ec))
-                        };
-                    }
-
-                    if (sensorData.waterTemp !== undefined) {
-                        readings.waterTemp = {
-                            value: parseFloat(sensorData.waterTemp),
-                            status: await getSensorStatus('waterTemp', parseFloat(sensorData.waterTemp))
-                        };
-                    }
-
-                    if (sensorData.airTemp !== undefined) {
-                        readings.airTemp = {
-                            value: parseFloat(sensorData.airTemp),
-                            status: await getSensorStatus('airTemp', parseFloat(sensorData.airTemp))
-                        };
-                    }
-
-                    if (sensorData.humidity !== undefined) {
-                        readings.humidity = {
-                            value: parseFloat(sensorData.humidity),
-                            status: await getSensorStatus('humidity', parseFloat(sensorData.humidity))
-                        };
-                    }
-
-                    if (sensorData.waterLevel !== undefined) {
-                        readings.waterLevel = {
-                            value: parseFloat(sensorData.waterLevel),
-                            percentage: parseFloat(sensorData.waterLevel),
-                            volume: readings.waterLevel?.volume,
-                            totalVolume: readings.waterLevel?.totalVolume,
-                            status: await getSensorStatus('waterLevel', parseFloat(sensorData.waterLevel))
-                        };
-                    }
-
-                    // Ensure we have some readings (either from existing or provided data)
-                    if (Object.keys(readings).length === 0) {
-                        continue; // Skip this iteration if no readings
-                    }
-
-                    const newReading = await Sensor.create({
-                        deviceId: 'ADMIN_TEST',
-                        readings,
-                        timestamp: sensorData.timestamp ? new Date(sensorData.timestamp) : new Date()
-                    });
-
-                    createdReadings.push(newReading);
+            // Handle Air Temperature
+            if (readings.airTemp !== undefined) {
+                let air_temp = parseFloat(readings.airTemp);
+                if (isNaN(air_temp)) {
+                    air_temp = 0;
                 }
+                readingsObject.airTemp = {
+                    value: air_temp,
+                    status: await getSensorStatus('airTemp', air_temp),
+                    timestamp: new Date()
+                };
+            } else if (latestReading?.readings?.airTemp) {
+                readingsObject.airTemp = latestReading.readings.airTemp;
+            } else {
+                readingsObject.airTemp = {
+                    value: 0,
+                    status: await getSensorStatus('airTemp', 0),
+                    timestamp: new Date()
+                };
+            }
+
+            // Handle Humidity
+            if (readings.humidity !== undefined) {
+                let humidity_value = parseFloat(readings.humidity);
+                if (isNaN(humidity_value) || humidity_value < 0 || humidity_value > 100) {
+                    humidity_value = 0;
+                }
+                readingsObject.humidity = {
+                    value: humidity_value,
+                    status: await getSensorStatus('humidity', humidity_value),
+                    timestamp: new Date()
+                };
+            } else if (latestReading?.readings?.humidity) {
+                readingsObject.humidity = latestReading.readings.humidity;
+            } else {
+                readingsObject.humidity = {
+                    value: 0,
+                    status: await getSensorStatus('humidity', 0),
+                    timestamp: new Date()
+                };
+            }
+
+            // Create the sensor reading
+            const reading = await Sensor.create({
+                deviceId: 'TEST_SENSOR',
+                readings: readingsObject,
+                timestamp: new Date()
+            });
+
+            // Broadcast realtime update via WebSocket
+            try {
+                const { broadcastSensorUpdate } = require('../services/websocket');
+                broadcastSensorUpdate(readingsObject);
+            } catch (wsError) {
+                // WebSocket broadcast failed silently
+            }
+
+            // Check sensor status and create notifications if needed
+            try {
+                await NotificationController.checkSensorStatus(reading.readings);
+            } catch (notificationError) {
+                // Don't fail the sensor data storage if notification fails
             }
 
             res.status(201).json({
                 success: true,
-                message: `Successfully created ${createdReadings.length} test sensor readings`,
-                data: {
-                    count: createdReadings.length,
-                    readings: createdReadings
-                }
+                message: 'Test sensor data stored successfully',
+                data: reading
             });
+
         } catch (error) {
-            console.error('Error creating test sensor data:', error);
+            console.error('Error in sensor testing:', error);
             res.status(500).json({
                 success: false,
-                message: 'Error creating test sensor data',
+                message: 'Error storing test sensor data',
                 error: error.message
             });
         }
@@ -2576,7 +2542,7 @@ storeSensorData: asyncHandler(async (req, res) => {
     simplifiedPHCalibration: asyncHandler(async (req, res) => {
         try {
             const { point, ph_value, voltage } = req.body;
-            
+
             if (!point || !ph_value || !voltage) {
                 return res.status(400).json({
                     success: false,
@@ -2635,7 +2601,7 @@ storeSensorData: asyncHandler(async (req, res) => {
     simplifiedECCalibration: asyncHandler(async (req, res) => {
         try {
             const { point, ec_value, voltage } = req.body;
-            
+
             if (!point || !ec_value || !voltage) {
                 return res.status(400).json({
                     success: false,
@@ -2968,7 +2934,7 @@ SensorController.storePHCalibrationPoint = asyncHandler(async (req, res) => {
                 isCalibrated: calibration.isCalibrated
             }
         };
-        
+
         console.log('[pH Calibration] Sending response:', response);
         res.json(response);
 
@@ -3079,19 +3045,19 @@ SensorController.cleanupOldReadings = asyncHandler(async (req, res) => {
     try {
         const { retentionDays } = req.body;
         const retentionDaysNum = parseInt(retentionDays) || 30;
-        
+
         // Calculate cutoff date
         const cutoffDate = new Date();
         cutoffDate.setDate(cutoffDate.getDate() - retentionDaysNum);
-        
+
         // Delete old readings
         const { Reading } = require('../models/Reading');
         const result = await Reading.deleteMany({
             createdAt: { $lt: cutoffDate }
         });
-        
+
         console.log(`Cleanup: Deleted ${result.deletedCount} readings older than ${retentionDaysNum} days`);
-        
+
         res.json({
             success: true,
             message: `Deleted ${result.deletedCount} old readings`,
@@ -3116,9 +3082,9 @@ SensorController.clearAllReadings = asyncHandler(async (req, res) => {
         // Delete all readings
         const { Reading } = require('../models/Reading');
         const result = await Reading.deleteMany({});
-        
+
         console.log(`Clear All: Deleted ${result.deletedCount} total readings`);
-        
+
         res.json({
             success: true,
             message: `Deleted all ${result.deletedCount} readings`,
@@ -3133,6 +3099,95 @@ SensorController.clearAllReadings = asyncHandler(async (req, res) => {
             success: false,
             message: 'Error clearing all readings',
             error: error.message
+        });
+    }
+});
+
+// Add new sensor testing methods to SensorController
+SensorController.startSensorTesting = asyncHandler(async (req, res) => {
+    try {
+        const sensorTestingService = require('../services/SensorTestingService');
+        const config = req.body;
+
+        const result = await sensorTestingService.startTesting(config);
+
+        res.status(200).json({
+            success: true,
+            ...result
+        });
+    } catch (error) {
+        console.error('Error starting sensor testing:', error);
+        res.status(500).json({
+            success: false,
+            message: error.message || 'Failed to start sensor testing'
+        });
+    }
+});
+
+// Stop continuous sensor testing
+SensorController.stopSensorTesting = asyncHandler(async (req, res) => {
+    try {
+        const sensorTestingService = require('../services/SensorTestingService');
+
+        const result = await sensorTestingService.stopTesting();
+
+        res.status(200).json({
+            success: true,
+            ...result
+        });
+    } catch (error) {
+        console.error('Error stopping sensor testing:', error);
+        res.status(500).json({
+            success: false,
+            message: error.message || 'Failed to stop sensor testing'
+        });
+    }
+});
+
+// Get sensor testing status
+SensorController.getSensorTestingStatus = asyncHandler(async (req, res) => {
+    try {
+        const sensorTestingService = require('../services/SensorTestingService');
+
+        const state = sensorTestingService.getState();
+
+        res.status(200).json({
+            success: true,
+            data: state
+        });
+    } catch (error) {
+        console.error('Error getting sensor testing status:', error);
+        res.status(500).json({
+            success: false,
+            message: error.message || 'Failed to get sensor testing status'
+        });
+    }
+});
+
+// Update sensor testing configuration (ranges only while running)
+SensorController.updateSensorTestingConfig = asyncHandler(async (req, res) => {
+    try {
+        const sensorTestingService = require('../services/SensorTestingService');
+        const { ranges } = req.body;
+
+        if (!ranges || typeof ranges !== 'object') {
+            return res.status(400).json({
+                success: false,
+                message: 'Ranges configuration is required'
+            });
+        }
+
+        const result = await sensorTestingService.updateConfig(ranges);
+
+        res.status(200).json({
+            success: true,
+            ...result
+        });
+    } catch (error) {
+        console.error('Error updating sensor testing config:', error);
+        res.status(500).json({
+            success: false,
+            message: error.message || 'Failed to update sensor testing configuration'
         });
     }
 });

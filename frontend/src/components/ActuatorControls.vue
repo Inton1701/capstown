@@ -31,8 +31,8 @@
               <div class="actuator-header">
                 <span class="status-bullet status-idle"></span>
                 <i class="fas fa-vials actuator-icon" style="color: #4361ee;"></i>
-                <span class="actuator-name">Combined Fertilizer</span>
-                <!-- Combined Fertilizer Status Badge -->
+                <span class="actuator-name">Fertilizer & pH Stabilizer</span>
+                <!-- Fertilizer & pH Stabilizer Status Badge -->
                 <span v-if="autoDosingStatus" class="combined-fertilizer-status ms-2">
                   <span class="badge" :class="statusBadgeClass">
                     {{ getStatusText() }}
@@ -46,8 +46,9 @@
             :data-actuator-type="actuator.type" :class="{
               'rule-controlled': actuator.mode === 'rule',
               'dispensing-disabled': (actuator.type === 'fertilizer-pump' && isDispensingFertilizers) ||
-                (actuator.type === 'pump' && actuator.name === 'Irrigation Pump' && isDispensingFertilizers) ||
-                (actuator.type === 'sensor-pump' && actuator.disabledControls)
+                (actuator.type === 'ph-pump' && isPhStabilizerActive) ||
+                (actuator.type === 'pump' && actuator.name === 'Irrigation Pump' && (isDispensingFertilizers || isPhStabilizerActive)) ||
+                (actuator.type === 'sensor-pump' && (actuator.disabledControls || isDispensingFertilizers || isPhStabilizerActive))
             }">
 
             <div class="mode-badge" :class="getModeClass(actuator)">
@@ -58,8 +59,9 @@
               'clickable': isClickable(actuator.id),
               'disabled': actuator.mode === 'rule' ||
                 (actuator.type === 'fertilizer-pump' && isDispensingFertilizers) ||
-                (actuator.type === 'pump' && actuator.name === 'Irrigation Pump' && isDispensingFertilizers) ||
-                (actuator.type === 'sensor-pump' && actuator.disabledControls),
+                (actuator.type === 'ph-pump' && isPhStabilizerActive) ||
+                (actuator.type === 'pump' && actuator.name === 'Irrigation Pump' && (isDispensingFertilizers || isPhStabilizerActive)) ||
+                (actuator.type === 'sensor-pump' && (actuator.disabledControls || isDispensingFertilizers || isPhStabilizerActive)),
               'waiting-fertilizer': actuator.type === 'fertilizer-pump' && isDispensingFertilizers && isWaitingForDispensing(actuator)
             }">
               <div class="actuator-header">
@@ -209,7 +211,7 @@
     </div>
   </div>
 
-  <!-- Combined Fertilizer Modal -->
+  <!-- Fertilizer & pH Stabilizer Modal -->
   <CombinedFertilizerModal ref="combinedFertilizerModalRef" :fertilizerPumps="fertilizerPumps"
     :isDispensingFertilizers="isDispensingFertilizers" :autoDosingActive="autoDosingActive"
     :currentDispensingStep="currentDispensingStep" :totalDispensingSteps="totalDispensingSteps"
@@ -279,6 +281,7 @@ const showLegendModal = ref(false)
 // Fertilizer state
 const fertilizerPumps = ref([])
 const isDispensingFertilizers = ref(false)
+const isPhStabilizerActive = ref(false)
 const currentDispensingStep = ref(0)
 const totalDispensingSteps = ref(0)
 const dispensingTimerId = ref(null)
@@ -377,7 +380,7 @@ const isClickable = (id) => {
       (actuator.type === 'pump' && actuator.name === 'Irrigation Pump'))) {
     return false
   }
-  if (actuator && actuator.type === 'sensor-pump' && actuator.disabledControls) {
+  if (actuator && actuator.type === 'sensor-pump' && (actuator.disabledControls || isDispensingFertilizers.value || isPhStabilizerActive.value)) {
     return false
   }
   return actuator && ['pump', 'fertilizer-pump', 'ph-pump', 'sensor-pump', 'fan', 'chiller'].includes(actuator.type)
@@ -922,7 +925,7 @@ const initializeAutoDosingState = async () => {
         await updateAutoDosingStatus()
         
         if (typeof window.showToast === 'function') {
-          window.showToast('Auto-dosing is active. Click Combined Fertilizer to view status.', 'info')
+          window.showToast('Auto-dosing is active. Click Fertilizer & pH Stabilizer to view status.', 'info')
         }
       }
     }
@@ -1442,6 +1445,15 @@ const getStatusText = () => {
 }
 
 // Lifecycle hooks
+// Handle fertilizer progress updates (including pH stabilizer)
+const handleFertilizerProgress = (event) => {
+  const data = event.detail
+  if (data.phStabilizerActive !== undefined) {
+    isPhStabilizerActive.value = data.phStabilizerActive
+    console.log('pH stabilizer status updated via WebSocket:', data.phStabilizerActive)
+  }
+}
+
 onMounted(async () => {
   try {
     const { data } = await axios.get(`${API_URL}/actuators/status`)
@@ -1471,7 +1483,7 @@ onMounted(async () => {
           }
         })
         
-        // Restore combined fertilizer modal state if needed
+        // Restore fertilizer & pH stabilizer modal state if needed
         populateFertilizerPumps()
       }
       
@@ -1479,7 +1491,8 @@ onMounted(async () => {
       try {
         const fertilizerStatusResponse = await axios.get(`${API_URL}/actuators/fertilizer-status`)
         if (fertilizerStatusResponse.data.success) {
-          const { isActive, activeFertilizers, hasActiveFertilizers } = fertilizerStatusResponse.data.data
+          const { isActive, activeFertilizers, hasActiveFertilizers, 
+                  phStabilizerActive, activePhPumps, hasActivePhPumps, anySystemActive } = fertilizerStatusResponse.data.data
           
           if (isActive || hasActiveFertilizers) {
             console.log('Fertilizer dispensing is active according to backend')
@@ -1491,6 +1504,23 @@ onMounted(async () => {
                 activeFertilizerAmounts.value[fertilizer.id] = fertilizer.actualAmount
               }
             })
+          }
+          
+          // Handle pH stabilizer status
+          if (phStabilizerActive || hasActivePhPumps) {
+            console.log('pH stabilizer is active according to backend')
+            isPhStabilizerActive.value = true
+            
+            // Update pH pump amounts
+            if (activePhPumps) {
+              activePhPumps.forEach(phPump => {
+                if (phPump.actualAmount) {
+                  activePhPumpAmounts.value[phPump.id] = phPump.actualAmount
+                }
+              })
+            }
+          } else {
+            isPhStabilizerActive.value = false
           }
         }
       } catch (fertilizerError) {
@@ -1506,6 +1536,9 @@ onMounted(async () => {
   
   // Set up WebSocket sensor update listener
   addSensorUpdateListener(handleSensorUpdate)
+  
+  // Add fertilizer progress listener to detect pH stabilizer status
+  window.addEventListener('fertilizer-progress', handleFertilizerProgress)
   
   connectWebSocket()
   populateFertilizerPumps()
@@ -1537,6 +1570,9 @@ onMounted(async () => {
     
     // Clean up sensor update listener
     removeSensorUpdateListener(handleSensorUpdate)
+    
+    // Clean up fertilizer progress listener
+    window.removeEventListener('fertilizer-progress', handleFertilizerProgress)
     
     if (nextCheckTimerId.value) {
       clearInterval(nextCheckTimerId.value)

@@ -14,7 +14,7 @@ const upload = multer({ storage: multer.memoryStorage() });
 const CameraController = require('../controllers/CameraController');
 const NotificationController = require('../controllers/NotificationController');
 const AnalyticsController = require('../controllers/AnalyticsController');
-const SettingsController = require('../controllers/settingsController'); // Fixed case
+const SettingsController = require('../controllers/SettingsController'); // Fixed case
 const UserController = require('../controllers/UserController');
 const SmsController = require('../controllers/SmsController');
 const { authenticateToken, requirePermission, requireAdmin, requireAdminOrCoAdmin } = require('../middleware/auth');
@@ -226,6 +226,12 @@ router.get('/sensors/calibration/water-level', SensorController.getWaterLevelCal
 
 router.post('/admin/test-sensors', authenticateToken, requireAdmin, SensorController.testSensors);
 
+// Continuous sensor testing routes
+router.post('/admin/sensor-testing/start', authenticateToken, requireAdmin, SensorController.startSensorTesting);
+router.post('/admin/sensor-testing/stop', authenticateToken, requireAdmin, SensorController.stopSensorTesting);
+router.get('/admin/sensor-testing/status', authenticateToken, requireAdmin, SensorController.getSensorTestingStatus);
+router.patch('/admin/sensor-testing/config', authenticateToken, requireAdmin, SensorController.updateSensorTestingConfig);
+
 // ========================================
 // PLANT MANAGEMENT ROUTES
 // ========================================
@@ -269,6 +275,13 @@ router.post('/actuators/fertilizer/auto-dose/stop', ActuatorController.stopAutoD
 router.get('/actuators/fertilizer/auto-dose/status', ActuatorController.getAutoDosingStatusApi);
 router.get('/actuators/fertilizer/auto-dose/dispensing-records/pending', ActuatorController.getPendingAutoDosingRecords);
 router.post('/actuators/fertilizer/auto-dose/dispensing-records/save', ActuatorController.savePendingAutoDosingRecords);
+
+// pH Stabilizer
+router.post('/actuators/ph-stabilizer/start', ActuatorController.startPHStabilizerApi);
+router.post('/actuators/ph-stabilizer/stop', ActuatorController.stopPHStabilizerApi);
+router.get('/actuators/ph-stabilizer/status', ActuatorController.getPHStabilizerStatusApi);
+router.get('/actuators/ph-stabilizer/dispensing-records/pending', ActuatorController.getPendingPHRecords);
+router.post('/actuators/ph-stabilizer/dispensing-records/save', ActuatorController.savePendingPHRecords);
 
 router.post('/actuators/reset/individual', authenticateToken, requireAdmin, ActuatorController.resetIndividualActuator);
 router.post('/actuators/reset/bulk', authenticateToken, requireAdmin, ActuatorController.resetAllActuators);

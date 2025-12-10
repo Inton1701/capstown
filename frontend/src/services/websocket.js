@@ -63,6 +63,13 @@ export const setupWebSocket = (url) => {
         });
         window.dispatchEvent(tempHumEvent);
       }
+      // Handle sensor test updates
+      else if (message.type === 'sensor_test_update') {
+        const sensorTestEvent = new CustomEvent('sensor_test_update', {
+          detail: message.data
+        });
+        window.dispatchEvent(sensorTestEvent);
+      }
       // Handle notifications
       else if (message.type === 'notification') {
         const notificationEvent = new CustomEvent('notification', {
@@ -135,4 +142,14 @@ export const addTempHumidityUpdateListener = (callback) => {
 
 export const removeTempHumidityUpdateListener = (callback) => {
   window.removeEventListener('air_temp_humidity_update', callback);
+};
+
+export const addSensorTestUpdateListener = (callback) => {
+  window.addEventListener('sensor_test_update', (event) => {
+    callback(event.detail);
+  });
+};
+
+export const removeSensorTestUpdateListener = (callback) => {
+  window.removeEventListener('sensor_test_update', callback);
 };

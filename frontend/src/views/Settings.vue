@@ -596,7 +596,7 @@
                   <h5 class="mb-3">Sensor Reading Collection</h5>
                   <div class="row g-3">
                     <div class="col-md-6">
-                      <label class="form-label">Save Interval (seconds)</label>
+                      <label class="form-label">Save Interval</label>
                       <select 
                         v-model.number="dataSettings.readingSaveInterval" 
                         class="form-select"

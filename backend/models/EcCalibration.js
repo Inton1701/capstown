@@ -32,8 +32,7 @@ const ecCalibrationSchema = new mongoose.Schema({
   }
 });
 
-// Remove calculation logic - ESP32 handles all calculations
-// Keep only data storage and retrieval methods
+
 
 const EcCalibration = mongoose.model('EcCalibration', ecCalibrationSchema);
 module.exports = EcCalibration;

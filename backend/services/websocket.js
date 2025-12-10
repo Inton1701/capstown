@@ -3,8 +3,12 @@ const { v4: uuidv4 } = require('uuid');
 
 let wss;
 const clients = new Map(); // Track connected clients with IDs and types
+let latestSensorData = null; // Store latest real-time sensor data
 
 const initWebSocket = (server) => {
+    // Initialize with latest database reading if available
+    initializeLatestSensorData();
+    
     wss = new WebSocket.Server({ 
         server,
         path: '/ws',
@@ -297,6 +301,9 @@ const broadcastNotification = (notification) => {
 const broadcastSensorUpdate = (sensorData) => {
     if (!wss) return;
     
+    // Store latest sensor data for real-time access
+    latestSensorData = sensorData;
+    
     // Ensure airTemp and humidity have timestamps if they're included in the data
     if (sensorData.airTemp && !sensorData.airTemp.timestamp) {
         sensorData.airTemp.timestamp = new Date();
@@ -329,6 +336,18 @@ const broadcastSensorUpdate = (sensorData) => {
 const broadcastTempHumUpdate = (data) => {
     if (!wss) return;
     
+    // Update latest sensor data with new air temp and humidity
+    if (latestSensorData) {
+        latestSensorData.airTemp = data.airTemp;
+        latestSensorData.humidity = data.humidity;
+    } else {
+        // If no previous data, create new object with just temp and humidity
+        latestSensorData = {
+            airTemp: data.airTemp,
+            humidity: data.humidity
+        };
+    }
+    
     // Ensure the data includes timestamps for each sensor
     if (data.airTemp && !data.airTemp.timestamp) {
         data.airTemp.timestamp = new Date();
@@ -357,6 +376,47 @@ const broadcastTempHumUpdate = (data) => {
     });
 };
 
+// Broadcast sensor testing updates to all frontend clients
+const broadcastSensorTestUpdate = (data) => {
+    if (!wss) return;
+    
+    const message = JSON.stringify({
+        type: 'sensor_test_update',
+        data: data,
+        timestamp: Date.now()
+    });
+
+    wss.clients.forEach((client) => {
+        const clientInfo = clients.get(client);
+        // Only send to frontend clients
+        if (client.readyState === WebSocket.OPEN && clientInfo?.type === 'frontend') {
+            try {
+                client.send(message);
+            } catch (error) {
+                console.warn('Error sending sensor test update:', error.message);
+            }
+        }
+    });
+};
+
+// Initialize latest sensor data from database on startup
+const initializeLatestSensorData = async () => {
+    try {
+        const { Sensor } = require('../models/Sensor');
+        const latestReading = await Sensor.findOne().sort({ timestamp: -1 });
+        if (latestReading && latestReading.readings) {
+            latestSensorData = latestReading.readings;
+        }
+    } catch (error) {
+        // Silently handle initialization error
+    }
+};
+
+// Get latest real-time sensor data
+const getLatestSensorData = () => {
+    return latestSensorData;
+};
+
 module.exports = {
     initWebSocket,
     broadcastActuatorUpdate,
@@ -365,5 +425,7 @@ module.exports = {
     sendInitialAutoDosingStatus,
     broadcastNotification,
     broadcastSensorUpdate,
-    broadcastTempHumUpdate
+    broadcastTempHumUpdate,
+    broadcastSensorTestUpdate,
+    getLatestSensorData
 };

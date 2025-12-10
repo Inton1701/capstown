@@ -74,45 +74,66 @@ class AutoDosingManager {
     }
 
     const recordsToSave = [...pendingAutoDosingRecords];
+    
+    // Clear pending records immediately to prevent blocking stop operation
+    pendingAutoDosingRecords = [];
 
     try {
       const savedRecords = [];
+      const actuatorController = this.getActuatorController();
       
-      for (const record of recordsToSave) {
-        const actuatorController = this.getActuatorController();
+      // Process records in batches to prevent blocking
+      const batchSize = 5;
+      for (let i = 0; i < recordsToSave.length; i += batchSize) {
+        const batch = recordsToSave.slice(i, i + batchSize);
         
-        try {
-          // Save as activity log entry with auto-dosing details
-          const activityData = {
-            actuatorId: record.fertilizerId,
-            action: 'auto_dose_completed',
-            details: {
-              requestedAmount: record.requestedAmount,
-              actualAmount: record.actualAmount,
-              duration: record.duration,
-              cycle: record.cycle,
-              efficiency: ((record.actualAmount / record.requestedAmount) * 100).toFixed(1) + '%'
-            },
-            timestamp: record.timestamp,
-            triggeredBy: 'system',
-            type: 'auto'
-          };
+        // Process batch in parallel but limit concurrency
+        const batchPromises = batch.map(async (record) => {
+          try {
+            // Save as activity log entry with auto-dosing details
+            const activityData = {
+              actuatorId: record.fertilizerId,
+              action: 'auto_dose_completed',
+              details: {
+                requestedAmount: record.requestedAmount,
+                actualAmount: record.actualAmount,
+                duration: record.duration,
+                cycle: record.cycle,
+                efficiency: ((record.actualAmount / record.requestedAmount) * 100).toFixed(1) + '%'
+              },
+              timestamp: record.timestamp,
+              triggeredBy: 'system',
+              type: 'auto'
+            };
 
-          // Save to activity log
-          await actuatorController.logActivity(record.fertilizerId, activityData);
-          savedRecords.push(record);
-        } catch (saveError) {
-          // Skip failed records
+            // Save to activity log
+            await actuatorController.logActivity(record.fertilizerId, activityData);
+            return record;
+          } catch (saveError) {
+            // Skip failed records but don't block the process
+            return null;
+          }
+        });
+        
+        const batchResults = await Promise.allSettled(batchPromises);
+        batchResults.forEach(result => {
+          if (result.status === 'fulfilled' && result.value) {
+            savedRecords.push(result.value);
+          }
+        });
+        
+        // Small delay between batches to prevent overwhelming the system
+        if (i + batchSize < recordsToSave.length) {
+          await new Promise(resolve => setTimeout(resolve, 10));
         }
       }
-
-      // Clear the pending records after successful save
-      pendingAutoDosingRecords = [];
       
       return { saved: savedRecords.length, records: savedRecords };
       
     } catch (error) {
-      throw error;
+      // Don't throw error during stop operation to prevent blocking
+      console.error('Error saving auto-dosing records:', error);
+      return { saved: 0, records: [], error: error.message };
     }
   }
   
@@ -245,60 +266,77 @@ this.updateState({
     try {
       if (!this.state.active) return { status: 'not_active' };
       
-      // Clear timer
+      // Clear timer immediately
       if (this.timer) {
         clearTimeout(this.timer);
         this.timer = null;
       }
       
-      // Clean up pumps
-      const actuatorController = this.getActuatorController();
-      
-      // Stop any active fertilizer pumps
-      const activePumps = await Actuator.find({
-        type: 'fertilizer-pump',
-        status: 'active'
-      });
-      
-      for (const pump of activePumps) {
-        await actuatorController.updateStatus(pump.id, {
-          status: 'idle',
-          mode: 'manual'
-        }).catch(() => {});
-      }
-      
-      // Restore irrigation pump and keep sensor pump active
-      await actuatorController.restoreIrrigationPumpMode().catch(() => {});
-      await actuatorController.keepSensorPumpActive().catch(() => {});
-      
-      // Save any pending auto-dosing records before resetting state
-      try {
-        const saveResult = await this.savePendingAutoDosingRecordsToDatabase();
-      } catch (saveError) {
-        // Continue with cleanup even if save fails
-      }
-      
-      // Update state
+      // Update state immediately to indicate stopping
       this.updateState({
         active: false,
         dispensing: false,
-        mixing: false,
-        currentCycle: 0
+        mixing: false
       });
       
-      return { status: 'stopped', message: 'Auto-dosing stopped' };
+      // Clean up pumps asynchronously but don't block the response
+      const actuatorController = this.getActuatorController();
+      
+      // Start cleanup operations in parallel
+      const cleanupPromises = [];
+      
+      // Stop active fertilizer pumps
+      cleanupPromises.push(
+        Actuator.find({ type: 'fertilizer-pump', status: 'active' })
+          .then(activePumps => {
+            return Promise.allSettled(
+              activePumps.map(pump => 
+                actuatorController.updateStatus(pump.id, {
+                  status: 'idle',
+                  mode: 'manual'
+                }).catch(() => {})
+              )
+            );
+          })
+          .catch(() => {})
+      );
+      
+      // Restore infrastructure
+      cleanupPromises.push(
+        actuatorController.restoreIrrigationPumpMode().catch(() => {})
+      );
+      cleanupPromises.push(
+        actuatorController.keepSensorPumpActive().catch(() => {})
+      );
+      
+      // Save pending records asynchronously without blocking
+      cleanupPromises.push(
+        this.savePendingAutoDosingRecordsToDatabase().catch(saveError => {
+          console.error('Error saving pending records during stop:', saveError);
+        })
+      );
+      
+      // Don't wait for cleanup operations to complete - return immediately
+      // Let cleanup operations complete in background
+      Promise.allSettled(cleanupPromises).then(() => {
+        console.log('Auto-dosing cleanup completed');
+      });
+      
+      // Reset cycle counter
+      this.updateState({ currentCycle: 0 });
+      
+      return { status: 'stopped', message: 'Auto-dosing stopped immediately' };
+      
     } catch (error) {
-      autoDosingLogger.error(`Stop error: ${error.message}`);
+      console.error(`Stop error: ${error.message}`);
       
-      // Save any pending records even during stop error
-      try {
-        const saveResult = await this.savePendingAutoDosingRecordsToDatabase();
-      } catch (saveError) {
-        // Continue with cleanup even if save fails
-      }
+      // Ensure state is updated even if error occurs
+      this.updateState({ active: false, dispensing: false, mixing: false });
       
-      this.updateState({ active: false });
-      throw error;
+      // Try to save pending records without blocking
+      this.savePendingAutoDosingRecordsToDatabase().catch(() => {});
+      
+      return { status: 'stopped', message: 'Auto-dosing stopped with errors' };
     }
   }
   
